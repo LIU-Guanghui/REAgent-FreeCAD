@@ -4,7 +4,7 @@
 
 **让 Agent 从 STP、STL、工程图、图片或文字需求中重建可编辑的 FreeCAD 零件。**
 
-**REAgent** 是运行在 FreeCAD 内的 AI 助手：读取选定的输入，并在独立的 Target 窗口中逐步建立原生特征历史。
+**REAgent** 是运行在 FreeCAD 内的 AI 助手：由可编辑的 **Target** 窗口承担主控与参数化建模；在需要对照外部模型或工程图时，可同时打开独立的只读 **Source** 窗口。
 
 ## 功能特性
 
@@ -14,14 +14,10 @@
 - **/image2cad：** 从照片、截图或手绘等参考图片重建零件。
 - **/text2cad：** 按文字描述中的形状、尺寸和特征要求建模。
 
-下图展示 STP 重建的源模型、特征树与多视角对照。
+下图展示 Target 窗口中的参数化特征树以及多视角对照效果。
 
 <p align="center">
-  <a href="source.png"><img src="source.png" alt="Source 窗口中的源零件与 REAgent 对话、任务控制面板" width="1024"></a><br>
-</p>
-
-<p align="center">
-  <a href="result.png"><img src="result.png" alt="Target 窗口中的重建零件，以及包含布尔融合和圆角的原生特征树" width="1024"></a><br>
+  <a href="result.png"><img src="result.png" alt="Target 窗口中的参数化重建零件与原生特征树" width="1024"></a><br>
 </p>
 
 <p align="center">
@@ -44,17 +40,18 @@ Copy-Item -LiteralPath '.\addon\REAgent' -Destination 'C:\Program Files\FreeCAD 
 
 ## 快速开始
 
-1. **绑定窗口：** 启动两个独立、可见的 FreeCAD 进程，均切换到 REAgent 工作台，再分别点击 **Source** 和 **Target**。Source 打开助手面板并观察源模型，Target 负责重建模型。
-2. **配置模型：** 在 Source 面板打开 **Settings**，选择 **Anthropic、OpenAI 或 DeepSeek**等，填写 **Model** 与 **API key** 并保存。根据模型的实际能力设置推理强度、上下文容量和输出预算。重建所用服务须支持对应协议的流式响应、工具调用与图像输入。
-3. **开始重建：** 在 Source 面板点击 **New task**，输入 `/` 选中命令后点击 **Send**，在弹出的对话框选择输入文件、输出目录和补充信息，点击 **Start** 开始重建。
-4. **观察与调整：** 在对话区查看进展，通过 **Image** 浏览观察图片，通过 **Journal** 查看操作日志。可以在对话框发送普通消息来调整模型。
-5. **保存结果：** 在 Target 进程中检查特征树与参数编辑，在 Source 面板点击 **Save**，确认保存成功后点击 **End task**。
+1. **绑定窗口：** 启动 FreeCAD 并切换到 **REAgent** 工作台。若执行 `/text2cad`、`/image2cad` 或普通对话，只需打开一个 FreeCAD 进程并点击 **Target** 。若执行 `/stp2cad`、`/stl2cad` 或 `/drawing2cad`，请再打开第二个独立 FreeCAD 进程并点击 **Source** 。
+2. **配置模型：** 在 **Target** 面板打开 **Settings**，选择服务商（如 **Anthropic**、**OpenAI**、**DeepSeek**、**Gemini** 等），填写 **Model** 与 **API key** 并保存。配置统一保存在 `~/.reagent/models.json` 中。重建任务所用模型服务须支持流式响应、工具调用与图像输入。
+3. **开始对话：** 在 **Target** 面板点击 **New chat** 即可直接对话。
+4. **重建任务：** 输入 `/` 选择命令（`/stp2cad`、`/stl2cad`、`/drawing2cad`、`/image2cad`、`/text2cad`），在弹窗中选择输入文件、输出目录和补充说明后点击 **Start**。
+5. **观察与调整：** 在对话区实时查看进度；通过 **Image** 查看最新单视角/四视角/左右拼图，通过 **Journal** 查阅日志；需要中断当前轮次时点击 **Pause**，也可继续发送普通消息调整模型。
+6. **保存与结束：** 在 Target 窗口核对原生特征树和可编辑参数，点击 **Save** 保存 `.FCStd` 模型文件；完成后点击 **End chat** 释放会话绑定。
 
 ## CLI 调用示例
 
-**REAgent** 提供命令行接口（CLI），可通过 `python -m REAgent` 调用。
+**REAgent** 提供 10 条命令行子命令（`python -m REAgent`）：`launch`、`stop`、`status`、`open`、`task`、`run`、`compare`、`save`、`close`、`call`。
 
-先按上文保存模型配置，再运行下列 Python 脚本。按实际安装位置修改 `freecad_dir`。示例启动 Source 和 Target 窗口，使用返回的实例 ID 执行 `text2cad`，创建一个边长 10 mm 的实心立方体。
+先按上文在 `~/.reagent/models.json` 保存模型配置，再运行下列 Python 脚本（按实际位置调整 `freecad_dir`）。示例拉起隔离的 Target FreeCAD 实例、开启会话、用 `text2cad` 建立 10 mm 实心立方体、保存 `.FCStd`，随后释放绑定并退出 CLI 托管实例：
 
 ```python
 import json
@@ -68,28 +65,27 @@ cli_command = [str(freecad_dir / "bin" / "python.exe"), "-m", "REAgent"]
 cli_env = {**os.environ, "PYTHONPATH": str(freecad_dir / "Mod")}
 
 def run_cli(*args):
-    output = subprocess.check_output([*cli_command, *args,],env=cli_env,)
-    return json.loads(output)
+    output = subprocess.check_output([*cli_command, *args], env=cli_env)
+    payload = json.loads(output)
+    if not payload.get("ok"):
+        raise RuntimeError(payload.get("error"))
+    return payload["result"]
 
-instances = run_cli("lifecycle", "start_instances","--freecad-exe", str(freecad_dir / "bin" / "FreeCAD.exe"),)["result"]
-source_args = ("--source-instance-id", instances["source"]["instance_id"])
-
-task_id = run_cli("ui", "new_task", *source_args,)["task_id"]
-task_args = ("--task-id", task_id, *source_args)
-
-run_cli(
-    "ui", "start_task", *task_args,
-    "--workflow", "text2cad",
-    "--target-instance-id", instances["target"]["instance_id"],
-    "--output-dir", tempfile.mkdtemp(prefix="reagent-box-"),
-    "--objective", "Create a solid 10 mm × 10 mm × 10 mm box at the origin.",
-)
-
-saved = run_cli("ui", "save", *task_args,)["result"]["last_saved_checkpoint"]
-print(saved["saved_to"])
-
-end = run_cli("ui", "end_task", *task_args)
-print(end["result"]["reason"])
+session_dir = Path(tempfile.mkdtemp(prefix="reagent-box-"))
+run_cli("launch", "--role", "target", "--freecad-exe", str(freecad_dir / "bin" / "FreeCAD.exe"))
+try:
+    run_cli("open", "--session-dir", str(session_dir))
+    run_cli(
+        "task", "text2cad",
+        "--session-dir", str(session_dir),
+        "--prompt", "Create a solid 10 mm x 10 mm x 10 mm box at the origin.",
+        "--run",
+    )
+    saved = run_cli("save")
+    print(saved["path"])
+finally:
+    run_cli("close")
+    run_cli("stop", "--role", "target", "--quit")
 ```
 
 ## 许可证

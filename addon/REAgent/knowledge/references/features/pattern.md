@@ -1,50 +1,19 @@
-# Linear and Polar Pattern
+Read when: Creating `Mirrored`, `LinearPattern`, `PolarPattern`, `MultiTransform`, or `Scaled` features.
 
-Use congruence and measured translation or rotation to identify repeated native features. Establish their order, axis or direction, count, total extent or step spacing, and material action; equal spacing alone is insufficient.
+## Supported Transformation `TypeId`s (`5` Types via `cad_create`)
 
-Choose the receiving Body and references in the current Target state.
+All five transformation features repeat or transform explicit `Originals` (one or more predecessor features in the same `PartDesign::Body`).
 
-<!-- reagentfreecad:example:begin -->
-## Native command argument template
+| Transformation | Native `TypeId` | Key Writable Properties |
+| --- | --- | --- |
+| Planar mirror | `PartDesign::Mirrored` | `Originals` (feature list), `MirrorPlane` (`"XY_Plane"`, `"XZ_Plane"`, `"YZ_Plane"`, or `{"object": "DatumPlane", "subelements": []}`) |
+| Linear array | `PartDesign::LinearPattern` | `Originals`, `Direction`, `Length`, `Occurrences`, `Reversed` |
+| Circular array | `PartDesign::PolarPattern` | `Originals`, `Axis` (`"X_Axis"`, `"Y_Axis"`, `"Z_Axis"`, `DatumLine`, or sketch edge), `Angle` (total deg), `Occurrences`, `Reversed` |
+| Chained transform | `PartDesign::MultiTransform` | `Originals`, `Transformations` (`PropertyLinkList` of component `Mirrored`/`LinearPattern`/`PolarPattern`/`Scaled` objects) |
+| Feature scaling | `PartDesign::Scaled` | `Originals`, `Factor` (>0) |
 
-Measured repetition supports these actual seed features, one direction and a per-step offset.
+## Practical Usage Notes
 
-Bind the variables to actual readbacks and measurements. Read the command schema with `agent_get_capabilities` and pass this dictionary to `agent_execute_command`.
-
-```python
-# Bind all variables to actual returned values and measurements before use.
-arguments = {
-    "command": "PartDesign_LinearPattern",
-    "arguments": {
-        "body_name": body_name,
-        "intent": intent,
-        "evidence": [source_evidence_id, target_evidence_id],
-        "feature_name": feature_name,
-        "predecessor_name": predecessor_name,
-        "source_feature_names": source_feature_names,
-        "axis": {
-            "kind": "origin_axis",
-            "role": pattern_axis_role,
-        },
-        "extent_mode": "offset",
-        "distance_mm": pattern_offset_mm,
-        "occurrences": occurrences,
-        "reversed": reverse_direction,
-    },
-}
-```
-
-- `body_name`: Actual owned receiving Body name.
-- `intent`: Explain this operation's measured geometric purpose.
-- `source_evidence_id`: Source evidence actually issued in this session.
-- `target_evidence_id`: Current applicable Target evidence actually issued in this session.
-- `feature_name`: Choose an unused native name for this new feature.
-- `predecessor_name`: Actual current solid Tip of the receiving Body.
-- `source_feature_names`: Actual caller-ordered additive/subtractive seed feature names.
-- `pattern_axis_role`: Chosen same-Body Origin axis matching the observed repetition.
-- `pattern_offset_mm`: Measured per-step offset in this offset-mode example, mm.
-- `occurrences`: Observed total occurrences including the original.
-- `reverse_direction`: Choose from this feature's actual frame and material/rotation direction.
-
-Check native offset semantics, total occurrences and actual instances.
-<!-- reagentfreecad:example:end -->
+- **Direction / Axis references**: check exact accepted direction or plane `LinkSub` syntax by inspecting the created transformation with `cad_inspect(object_name=...)`.
+- **Single-solid overlap**: patterned instances should fuse cleanly onto or cut cleanly within the Body base stock without leaving disconnected floating solids.
+- **Dress-up separation**: pattern primary features before applying cosmetic edge fillets, unless the blend itself must repeat with the feature.

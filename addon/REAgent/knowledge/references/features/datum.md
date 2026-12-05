@@ -1,45 +1,31 @@
-# Datum and coordinate systems
+Read when: Creating reference planes, lines, points, or local coordinate systems.
 
-Use a Datum for a shared stable plane, axis, point or local frame. Keep origin, handed axes, rigid placement and parent reference distinct from intrinsic feature dimensions.
+## Supported Native Reference `TypeId`s (`cad_create`)
 
-Symmetric shapes may admit several intrinsic frames; after choosing one, record the remaining rigid transform. Confirm downstream reference support and check world-space geometry separately. A Datum supplies a reference, not a solid result.
+All four reference types provide non-solid geometric frames. Always pass `"parent": "Body"` (the owning `PartDesign::Body` name) in `cad_create`, otherwise `Part::*` objects are created at document root outside the Body.
 
-<!-- reagentfreecad:example:begin -->
-## Native command argument template
+| Native `TypeId` | Role | Typical Key Properties |
+| --- | --- | --- |
+| `Part::DatumPlane` | Stable custom plane for mapping sketches or mirroring | `AttachmentSupport`, `MapMode`, `AttachmentOffset`, `Placement` |
+| `Part::DatumLine` | Reference axis for `Revolution`, `Groove`, `PolarPattern` | `AttachmentSupport`, `MapMode`, `AttachmentOffset`, `Placement` |
+| `Part::DatumPoint` | Stable anchor point for references or loft sections | `AttachmentSupport`, `MapMode`, `AttachmentOffset`, `Placement` |
+| `Part::LocalCoordinateSystem` | Oriented 3-axis local coordinate frame (`Origin`) | `AttachmentSupport`, `MapMode`, `AttachmentOffset`, `Placement` |
 
-This example attaches to the receiving Body's own XY plane; choose the intended support and frame.
+## Practical Usage Rules
 
-Bind the variables to actual readbacks and measurements. Read the command schema with `agent_get_capabilities` and pass this dictionary to `agent_execute_command`.
-
-```python
-# Bind all variables to actual returned values and measurements before use.
-arguments = {
-    "command": "Part_DatumPlane",
-    "arguments": {
-        "body_name": body_name,
-        "intent": intent,
-        "evidence": [source_evidence_id, target_evidence_id],
-        "datum_name": datum_name,
-        "mode": "attached",
-        "reference": {
-            "kind": "origin_plane",
-            "role": "XY_Plane",
-        },
-        "position_mm": datum_attachment_offset_mm,
-        "axis": datum_attachment_axis,
-        "angle_deg": datum_attachment_angle_deg,
-    },
-}
-```
-
-- `body_name`: Actual owned receiving Body name.
-- `intent`: Explain this operation's measured geometric purpose.
-- `source_evidence_id`: Source evidence actually issued in this session.
-- `target_evidence_id`: Current applicable Target evidence actually issued in this session.
-- `datum_name`: Choose an unused native Datum name.
-- `datum_attachment_offset_mm`: Measured translation in the Datum's attachment coordinate system, mm.
-- `datum_attachment_axis`: Chosen nonzero rotation axis in the Datum's attachment coordinate system.
-- `datum_attachment_angle_deg`: Measured rotation about datum_attachment_axis, degrees.
-
-Check returned support, attachment frame and placement; the Datum is not a solid.
-<!-- reagentfreecad:example:end -->
+- Keep intrinsic feature dimensions separate from Datum placement/offset.
+- Typical `MapMode` on planar support is `"FlatFace"` (or `"ObjectXY"` on point/LCS; `"ObjectX"` when attaching a `DatumLine` to an Origin axis such as `X_Axis`/`Y_Axis`/`Z_Axis`). Check exact valid `MapMode` strings on a newly created Datum via `cad_inspect(object_name=...)`. When multiple Bodies exist in the document, verify the owning Body's actual Origin plane internal name (e.g. `XY_Plane001`) via `cad_inspect()` before setting `AttachmentSupport`.
+- When attaching `DatumPlane` parallel to an Origin plane at distance `d` along local normal:
+  ```json
+  {
+    "type_id": "Part::DatumPlane",
+    "name": "TopOffsetPlane",
+    "parent": "Body",
+    "properties": {
+      "AttachmentSupport": "XY_Plane",
+      "MapMode": "FlatFace",
+      "AttachmentOffset": {"position": [0.0, 0.0, 20.0], "axis": [0.0, 0.0, 1.0], "angle_deg": 0.0}
+    }
+  }
+  ```
+- Newly created datums are hidden by default and remain available as attachment references. Use `cad_inspect(object_name=...)` to check `AttachmentSupport`, `MapMode`, and `AttachmentOffset` after creation. Check the resulting `Placement` when it is returned.

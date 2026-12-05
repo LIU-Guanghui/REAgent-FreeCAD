@@ -1,1 +1,1 @@
-"""REAgent FreeCAD Addon package."""
+"""REAgent CAD reconstruction addon package."""

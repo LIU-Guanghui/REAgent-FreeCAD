@@ -1,1 +1,1 @@
-"""CLI package for dual-instance automation and script execution."""
+"""Pure-stdlib CLI package exposing the 10-command surface over client sessions."""

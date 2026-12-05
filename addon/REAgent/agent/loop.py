@@ -1,137 +1,292 @@
-"""Fixed complete-batch progression through a frozen domain tool boundary."""
+"""Linear single-threaded AgentLoop with Append-only cache preservation and compaction."""
 
-from REAgent.model.errors import ModelError
-from .errors import AgentError
-from .tools import project_calls
+from __future__ import annotations
+
+import json
+import threading
+from typing import Callable, Sequence
+
+from REAgent.errors import ModelError, REAgentError
+from REAgent.agent.context import compact_with_summary, evict_old_images, has_compactable_history
+from REAgent.agent.contracts import AgentConfig, AgentEvent, AgentResult, ToolExecutor
+from REAgent.model.contracts import (
+    Attachment,
+    Message,
+    ModelClient,
+    ModelResponse,
+    ToolCall,
+    ToolDef,
+    ToolResult,
+    Usage,
+)
 
 
-def _unexecuted_tail(session, tools, rows, start, reason, cause=None):
-    for index in range(start, len(rows)):
-        session.record_result(index, tools.unexecuted("not_executed", reason, cause=cause))
+def _batch_stop(recent_errors: Sequence[tuple[str, str]], cancel: threading.Event | None) -> str | None:
+    if cancel is not None and cancel.is_set():
+        return "cancelled"
+    if len(recent_errors) >= 3 and recent_errors[-3] == recent_errors[-2] == recent_errors[-1]:
+        return "stalled"
+    return None
 
 
-def _notify(session, tools, call, arguments, result, *, remaining=0, reason=None):
-    notification = tools.notification(call, arguments, result)
-    if notification is not None:
-        payload, images = notification
-        if remaining:
-            payload = {**payload, "unexecuted": {"count": remaining, "reason": reason}}
-        session.batches.describe(call.id, payload)
-        session.publish("tool_result", {**session.batches.pending.identity, **payload}, images=images)
+class AgentLoop:
+    """Sequential CAD-agnostic tool loop keeping conversation history append-only by default."""
 
+    def __init__(
+        self,
+        model: ModelClient,
+        executor: ToolExecutor,
+        *,
+        tools: Sequence[ToolDef] = (),
+        system_prompt: str = "",
+        config: AgentConfig | None = None,
+        snapshot_provider: Callable[[], str] | None = None,
+        task_context_provider: Callable[[], str] | None = None,
+    ) -> None:
+        self._model = model
+        self.executor = executor
+        self._tools = tools
+        self.config = config or AgentConfig()
+        self._snapshot_provider = snapshot_provider
+        self._task_context_provider = task_context_provider
+        self._messages: list[Message] = [Message(role="system", text=system_prompt)] if system_prompt else []
+        self._original_goal: str | None = None
+        self.usage = Usage()
+        self.last_usage: Usage | None = None
 
-def _execute_batch(session, tools, reply, published, generation):
-    calls = project_calls(reply.calls)
-    parsed, invalid, rejection = tools.preflight(calls, published)
-    rejection_index = rejection["index"] if rejection else None
-    rejection_id = calls[rejection_index].id if rejection else None
-    rows = [(arguments, tools.unexecuted(
-        "invalid_tool_request" if invalid[index] is not None else "batch_rejected" if rejection else "not_executed",
-        invalid[index] or (rejection["message"] if rejection else "Call has not executed"),
-        cause=rejection_id if index != rejection_index else None))
-        for index, arguments in enumerate(parsed)]
-    session.begin_batch(reply, rows, rejection=rejection)
-    if rejection:
-        _notify(session, tools, calls[rejection_index], *rows[rejection_index],
-                remaining=len(rows) - 1, reason="The batch was rejected before dispatch.")
-        return
-    identity = session.batches.pending.identity
-    if reply.content and not tools.suppress_reply(calls):
-        session.public_reply(reply, generation, progress=True)
-    for index, (call, arguments) in enumerate(zip(calls, parsed)):
-        remaining = len(rows) - index - 1
-        if session.cancelled(generation):
-            _unexecuted_tail(session, tools, rows, index, "Requirements changed or pause was requested")
-            break
+    @property
+    def messages(self) -> Sequence[Message]:
+        """Return the current conversation history."""
+        return self._messages
+
+    def load_messages(self, messages: Sequence[Message]) -> None:
+        """Replace conversation history from persisted messages (e.g. session resume)."""
+
+        self._messages = list(messages)
+        self.last_usage = None
+
+    def set_original_goal(self, goal: str | None) -> None:
+        """Record an explicit reconstruction goal to preserve across later compactions."""
+
+        clean = (goal or "").strip()
+        if clean:
+            self._original_goal = clean
+
+    def _retract_first_input(self, message: Message | None, step: int) -> None:
+        if step == 1 and message is not None and self._messages[-1] is message:
+            self._messages.pop()
+
+    def _emit(self, on_event: Callable[[AgentEvent], None] | None, kind: str, step: int, data: dict) -> None:
+        if on_event is not None:
+            on_event(AgentEvent(kind=kind, step=step, data=data))
+
+    def compact(
+        self,
+        *,
+        reason: str = "manual",
+        on_event: Callable[[AgentEvent], None] | None = None,
+        cancel: threading.Event | None = None,
+        step: int = 0,
+    ) -> bool:
+        """Compact conversation history via Stage 1 image eviction or Stage 2 summary reset."""
+
+        overflow = reason == "context_overflow"
+        if reason != "manual" and (not overflow or not has_compactable_history(self._messages)):
+            evicted_msgs, _ = evict_old_images(self._messages, drop_all=overflow)
+            if evicted_msgs is not None:
+                self._messages = evicted_msgs
+                self.last_usage = None
+                stage = "drop_overflow_images" if overflow else "evict_images"
+                self._emit(on_event, "compacted", step, {"stage": stage})
+                return True
+
+        if reason == "high_water" and not has_compactable_history(self._messages):
+            self._emit(on_event, "warning", step, {"message": "Skipped high-water compaction: no older turns yet"})
+            return False
+
+        new_msgs, summary_usage = compact_with_summary(
+            self._messages,
+            self._model,
+            context_window=self.config.context_window,
+            snapshot_provider=self._snapshot_provider,
+            task_context_provider=self._task_context_provider,
+            original_goal=self._original_goal,
+            reason=reason,
+            drop_pending_images=overflow,
+            cancel=cancel,
+            on_warning=lambda msg: self._emit(on_event, "warning", step, {"message": msg}),
+        )
+        self._messages = new_msgs
+        self.usage = self.usage.add(summary_usage)
+        self.last_usage = None
+        stage = "summary_drop_pending_images" if overflow else "summary_reset"
+        self._emit(on_event, "compacted", step, {"stage": stage})
+        return True
+
+    def _complete_step(
+        self,
+        *,
+        step: int,
+        on_event: Callable[[AgentEvent], None] | None,
+        cancel: threading.Event | None,
+    ) -> ModelResponse:
+        def handle_text(chunk: str) -> None:
+            if chunk:
+                self._emit(on_event, "text_delta", step, {"text": chunk})
+
         try:
-            session.check()
-            session.publish(status="preflighting_tool")
-        except (AgentError, ModelError) as exc:
-            result = tools.unexecuted(exc.code, str(exc)[:300])
-            session.record_result(index, result)
-            _unexecuted_tail(session, tools, rows, index + 1, "The current task no longer permits modeling", call.id)
-            _notify(session, tools, call, arguments, result, remaining=remaining,
-                    reason="The current task no longer permits modeling.")
-            raise
-        description = tools.describe(call, arguments)
-        session.publish("tool_started", {**identity, "tool_call_id": call.id, **description})
-        try:
-            session.dispatch_claim(generation)
-        except ModelError:
-            _unexecuted_tail(session, tools, rows, index, "Pause or new requirements arrived before dispatch")
-            break
-        try:
-            result = tools.execute(call, arguments, prepare_retention=session.prepare_retention,
-                prepare_handoff=session.prepare_handoff, action=session.action,
-                policy=session.active.policy, purpose=session.purpose,
-                generation=generation, on_progress=lambda value:
-                    session.publish("tool_progress", {"tool_call_id": call.id, **description, **value, **identity}))
-        except BaseException:
-            result = tools.interrupted(call)
-            session.record_result(index, result)
-            reason = "The reported operation was interrupted."
-            _unexecuted_tail(session, tools, rows, index + 1, reason, call.id)
-            _notify(session, tools, call, arguments, result, remaining=remaining, reason=reason)
-            raise
-        session.record_result(index, result)
-        if tools.report_ready(call, result):
-            session.finish_action()
-        is_error, effect = tools.result_state(result)
-        if is_error or effect == "unknown":
-            reason = ("The reported operation has an unknown outcome." if effect == "unknown"
-                      else "The reported operation failed.")
-            _unexecuted_tail(session, tools, rows, index + 1, reason, call.id)
-            _notify(session, tools, call, arguments, result, remaining=remaining, reason=reason)
-            break
-        try:
-            _notify(session, tools, call, arguments, result)
-        except BaseException:
-            _unexecuted_tail(session, tools, rows, index + 1, "An earlier result could not be processed", call.id)
-            raise
+            return self._model.complete(self._messages, self._tools, on_text=handle_text, cancel=cancel)
+        except ModelError as exc:
+            if exc.code != "context_overflow":
+                raise
+            self.compact(reason="context_overflow", on_event=on_event, cancel=cancel, step=step)
+            return self._model.complete(self._messages, self._tools, on_text=handle_text, cancel=cancel)
 
-def run(session, tools, *, resume):
-    try:
-        session.turn_control(resume=resume)
-        if resume:
-            session.requests.recover_model_outcome()
-        session.commit_batch(recover=resume)
-        if resume and session.report_only:
-            session.replay_report()
-            return session.publish(status="paused", reason="report_run_ended")
-        while True:
-            generation, paused = session.turn_control()
-            if paused:
-                return session.publish(status="paused", reason="pause_requested")
-            if session.report_only and session.report.requested:
-                session.replay_report()
-                return session.publish(status="model_stopped", reason="report_run_ended")
-            session.request_identity = {}
-            record = session.prepare_request(generation)
-            reply, published = session.request_model(record, generation)
-            if not reply.calls:
-                session.commit_batch(reply)
-                if session.report_only:
-                    session.replay_report()
-                    return session.publish(status="paused" if session.cancelled(generation) else "model_stopped",
-                                           reason="report_run_ended")
-                if session.cancelled(generation):
-                    return session.publish(status="paused", reason="requirements_changed_or_paused")
-                session.public_reply(reply, generation, progress=False)
-                if session.cancelled(generation):
-                    return session.publish(status="paused", reason="requirements_changed_or_paused")
-                return session.publish(status="model_stopped", reason="model_stopped_without_tools")
-            _execute_batch(session, tools, reply, published, generation)
-            session.commit_batch()
-            if session.cancelled(generation):
-                return session.publish(status="paused", reason="requirements_changed_or_paused")
-            session.check()
-    except (AgentError, ModelError) as exc:
-        if exc.code != "request_cancelled":
-            session.publish("error", {**session.request_identity, **exc.detail()})
-        return session.publish(status="paused", reason=exc.code)
-    except Exception as exc:
-        session.publish("error", {"code": "agent_internal_error", "message": type(exc).__name__})
-        return session.publish(status="paused", reason="agent_internal_error")
-    except BaseException:
-        session.publish(status="paused", reason="worker_interrupted")
-        raise
+    def _append_tool_result(self, result: ToolResult, *, step: int, on_event: Callable[[AgentEvent], None] | None) -> None:
+        self._messages.append(Message(role="tool", tool_result=result))
+        self._emit(
+            on_event,
+            "tool_end",
+            step,
+            {
+                "call_id": result.call_id,
+                "name": result.name,
+                "is_error": result.is_error,
+                "outcome_uncertain": result.outcome_uncertain,
+                "has_attachments": bool(result.attachments),
+            },
+        )
+
+    def _fill_skipped_calls(
+        self,
+        remaining: Sequence[ToolCall],
+        reason_text: str,
+        *,
+        step: int,
+        on_event: Callable[[AgentEvent], None] | None,
+    ) -> None:
+        for call in remaining:
+            skipped = ToolResult(call_id=call.id, name=call.name, content=reason_text, is_error=True)
+            self._append_tool_result(skipped, step=step, on_event=on_event)
+
+    def run(
+        self,
+        user_text: str = "",
+        *,
+        attachments: Sequence[Attachment] = (),
+        on_event: Callable[[AgentEvent], None] | None = None,
+        cancel: threading.Event | None = None,
+    ) -> AgentResult:
+        """Run the linear LLM <-> tool execution loop until completion or stop bound."""
+
+        appended_msg: Message | None = None
+        if user_text or attachments:
+            appended_msg = Message(role="user", text=user_text, attachments=tuple(attachments))
+            self._messages.append(appended_msg)
+
+        recent_errors: list[tuple[str, str]] = []
+        last_text = ""
+
+        for step in range(1, self.config.max_steps + 1):
+            if cancel is not None and cancel.is_set():
+                self._retract_first_input(appended_msg, step)
+                return AgentResult(status="cancelled", final_text=last_text, usage=self.usage, steps=step - 1)
+
+            if self.last_usage is not None and self.last_usage.total_input_tokens >= self.config.context_window * 0.8:
+                try:
+                    self.compact(reason="high_water", on_event=on_event, cancel=cancel, step=step)
+                except ModelError as exc:
+                    self._retract_first_input(appended_msg, step)
+                    status = "cancelled" if exc.code == "cancelled" else "error"
+                    self._emit(on_event, "error", step, exc.to_dict())
+                    return AgentResult(status=status, final_text=last_text, usage=self.usage, steps=step - 1, error=str(exc))
+
+            self._emit(on_event, "turn_start", step, {})
+            try:
+                resp = self._complete_step(step=step, on_event=on_event, cancel=cancel)
+            except ModelError as exc:
+                self._retract_first_input(appended_msg, step)
+                status = "cancelled" if exc.code == "cancelled" else "error"
+                self._emit(on_event, "error", step, exc.to_dict())
+                self._emit(on_event, "turn_end", step, {"status": status})
+                return AgentResult(status=status, final_text=last_text, usage=self.usage, steps=step, error=str(exc))
+
+            self.last_usage = resp.usage
+            self.usage = self.usage.add(resp.usage)
+            last_text = resp.message.text
+            self._messages.append(resp.message)
+            self._emit(
+                on_event,
+                "assistant_message",
+                step,
+                {"text": last_text, "usage": resp.usage.to_dict()},
+            )
+
+            calls = resp.message.tool_calls
+            if not calls:
+                self._emit(on_event, "turn_end", step, {"status": "completed"})
+                return AgentResult(status="completed", final_text=last_text, usage=self.usage, steps=step)
+
+            for idx, call in enumerate(calls):
+                if cancel is not None and cancel.is_set():
+                    self._fill_skipped_calls(
+                        calls[idx:],
+                        "Cancelled before tool execution.",
+                        step=step,
+                        on_event=on_event,
+                    )
+                    self._emit(on_event, "turn_end", step, {"status": "cancelled"})
+                    return AgentResult(status="cancelled", final_text=last_text, usage=self.usage, steps=step)
+
+                tool_data: dict[str, str] = {"name": call.name}
+                target = call.arguments.get("name") or call.arguments.get("object_name")
+                if isinstance(target, str) and target:
+                    tool_data["object"] = target
+                self._emit(on_event, "tool_start", step, tool_data)
+                if call.parse_error:
+                    result = ToolResult(call_id=call.id, name=call.name, content=call.parse_error, is_error=True)
+                else:
+                    try:
+                        result = self.executor.execute(call)
+                    except REAgentError as exc:
+                        err_text = f"{exc.code}: {exc}"
+                        if details := exc.details:
+                            err_text = f"{err_text}\ndetails: {json.dumps(details, ensure_ascii=False)}"
+                        result = ToolResult(call_id=call.id, name=call.name, content=err_text, is_error=True)
+
+                self._append_tool_result(result, step=step, on_event=on_event)
+
+                if result.outcome_uncertain:
+                    self._fill_skipped_calls(
+                        calls[idx + 1 :],
+                        "Skipped: preceding write operation outcome is uncertain.",
+                        step=step,
+                        on_event=on_event,
+                    )
+                    self._emit(on_event, "turn_end", step, {"status": "uncertain_outcome"})
+                    return AgentResult(
+                        status="uncertain_outcome",
+                        final_text=result.content,
+                        usage=self.usage,
+                        steps=step,
+                        error=result.content,
+                    )
+
+                if result.is_error:
+                    recent_errors.append((call.name, result.content))
+                else:
+                    recent_errors.clear()
+
+            stop_reason = _batch_stop(recent_errors, cancel)
+            status = stop_reason or ("max_steps" if step == self.config.max_steps else "continue")
+            self._emit(on_event, "turn_end", step, {"status": status})
+            if stop_reason is not None:
+                return AgentResult(
+                    status=stop_reason,
+                    final_text=last_text,
+                    usage=self.usage,
+                    steps=step,
+                    error=recent_errors[-1][1] if stop_reason == "stalled" else None,
+                )
+
+        return AgentResult(status="max_steps", final_text=last_text, usage=self.usage, steps=self.config.max_steps)

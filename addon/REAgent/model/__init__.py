@@ -1,1 +1,1 @@
-"""Model components; importing creates no live resources."""
+"""Pure-stdlib CAD-agnostic LLM client abstractions and two-protocol adapters."""

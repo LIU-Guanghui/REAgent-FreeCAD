@@ -1,1 +1,1 @@
-"""FreeCAD application-mode entry point for REAgent."""
+"""FreeCAD non-GUI startup hook (runtime bridge attaches in InitGui)."""

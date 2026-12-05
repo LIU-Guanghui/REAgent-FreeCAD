@@ -1,1 +1,1 @@
-"""Host components; importing creates no live resources."""
+"""FreeCAD host runtime adapter for REAgent."""

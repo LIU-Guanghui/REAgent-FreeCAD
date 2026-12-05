@@ -4,7 +4,7 @@ English | [简体中文](docs/README.zh-CN.md)
 
 **Reconstruct editable FreeCAD parts with an agent from STP, STL, engineering drawings, images, or text.**
 
-**REAgent** is an AI assistant running inside FreeCAD. It reads the selected input and progressively builds a native feature history in a separate Target window.
+**REAgent** is an AI assistant running inside FreeCAD. It controls reconstruction from the editable **Target** window and optionally inspects an external reference model in a separate read-only **Source** window.
 
 ## Features
 
@@ -14,18 +14,14 @@ English | [简体中文](docs/README.zh-CN.md)
 - **/image2cad** Reconstruct a part from reference images such as photos, screenshots, or hand-drawn sketches.
 - **/text2cad** Build a model from a text description of the required shape, dimensions, and features.
 
-The images below show the source model, the reconstructed feature tree and comparisons from multiple views for an STP reconstruction.
+The images below illustrate a reconstructed parametric feature tree in Target and multi-view visual comparisons.
 
 <p align="center">
-  <a href="docs/source.png"><img src="docs/source.png" alt="The source part and REAgent chat and task control panel in the Source window" width="1024"></a><br>
+  <a href="docs/result.png"><img src="docs/result.png" alt="Reconstructed parametric part and native feature tree in the Target window" width="1024"></a><br>
 </p>
 
 <p align="center">
-  <a href="docs/result.png"><img src="docs/result.png" alt="The reconstructed part and its native feature tree, including Boolean fusion and fillets, in the Target window" width="1024"></a><br>
-</p>
-
-<p align="center">
-  <a href="docs/comparison.png"><img src="docs/comparison.png" alt="Front, top, right and isometric views of Source and Target in the Image window" width="1024"></a><br>
+  <a href="docs/comparison.png"><img src="docs/comparison.png" alt="Front, top, right and isometric views comparing Source and Target in the Image window" width="1024"></a><br>
 </p>
 
 ## Installation and configuration
@@ -44,17 +40,18 @@ After installation, `<FreeCAD installation directory>/Mod/REAgent/InitGui.py` sh
 
 ## Quick start
 
-1. **Bind the windows:** Start two separate, visible FreeCAD processes and switch both to the REAgent workbench. Click **Source** in one and **Target** in the other. Source opens the assistant panel and inspects the source model; Target reconstructs the model.
-2. **Configure the model:** In the Source panel, open **Settings** and choose a provider such as **Anthropic**, **OpenAI**, or **DeepSeek**. Fill in **Model** and **API key**, then save. Set reasoning effort, context capacity, and output budget to match the model's capabilities. For reconstruction, the service must support streaming responses, tool calls, and image input through the corresponding protocol.
-3. **Start reconstruction.** In the Source panel, click **New task**, type `/`, select a command, then click **Send**. In the dialog, provide the task input, choose an output folder, and add any instructions. Click **Start**.
-4. **Observe and adjust:** Follow progress in the conversation. Open **Image** to browse the captured views and **Journal** to review the operation log. Use regular chat messages to request changes to the model.
-5. **Save the result:** In the Target window, inspect the feature tree and check that feature parameters are editable. In the Source panel, click **Save**. Confirm that the save succeeded, then click **End task**.
+1. **Bind the window(s):** Launch FreeCAD and switch to the **REAgent** workbench. For `/text2cad`, `/image2cad`, or general chat, open one FreeCAD process and click **Target**. For `/stp2cad`, `/stl2cad`, or `/drawing2cad`, also open a second separate FreeCAD process and click **Source**.
+2. **Configure the model:** In the **Target** panel, open **Settings**, select a provider (such as **Anthropic**, **OpenAI**, **DeepSeek**, **Gemini**, etc.), enter **Model** and **API key**, and save. Profiles are stored in `~/.reagent/models.json`. Services used for reconstruction should support streaming, tool calling, and image input.
+3. **Start chatting:** In the **Target** panel, click **New chat** to converse directly.
+4. **Start a reconstruction task:** Type `/` to choose a command (`/stp2cad`, `/stl2cad`, `/drawing2cad`, `/image2cad`, `/text2cad`), select the input file, output folder, and instructions in the dialog, and click **Start**.
+5. **Observe and adjust:** Follow progress in the transcript, click **Image** to inspect the latest single, four-view, or side-by-side comparison renders, and click **Journal** to inspect the log. Click **Pause** to interrupt a turn, or send regular messages to refine the model.
+6. **Save and finish:** Inspect the native feature tree and editable parameters in the Target window, click **Save** to save the `.FCStd` file, and click **End chat** when finished to release the session binding.
 
 ## CLI example
 
-**REAgent** provides a command-line interface (CLI) that you can invoke with `python -m REAgent`.
+**REAgent** provides a 10-command CLI (`python -m REAgent`): `launch`, `stop`, `status`, `open`, `task`, `run`, `compare`, `save`, `close`, and `call`.
 
-Save your model configuration as described above, then run the Python script below. Set `freecad_dir` to your FreeCAD installation directory. The example starts the Source and Target windows and uses the returned instance IDs to create a solid 10 mm cube with `text2cad`.
+After saving a model profile in `~/.reagent/models.json`, run the script below (adjust `freecad_dir` if needed). It launches an isolated Target FreeCAD instance, opens a session, creates a 10 mm cube via `text2cad`, saves it as `.FCStd`, releases the binding, and closes the CLI-managed instance:
 
 ```python
 import json
@@ -68,28 +65,27 @@ cli_command = [str(freecad_dir / "bin" / "python.exe"), "-m", "REAgent"]
 cli_env = {**os.environ, "PYTHONPATH": str(freecad_dir / "Mod")}
 
 def run_cli(*args):
-    output = subprocess.check_output([*cli_command, *args,],env=cli_env,)
-    return json.loads(output)
+    output = subprocess.check_output([*cli_command, *args], env=cli_env)
+    payload = json.loads(output)
+    if not payload.get("ok"):
+        raise RuntimeError(payload.get("error"))
+    return payload["result"]
 
-instances = run_cli("lifecycle", "start_instances","--freecad-exe", str(freecad_dir / "bin" / "FreeCAD.exe"),)["result"]
-source_args = ("--source-instance-id", instances["source"]["instance_id"])
-
-task_id = run_cli("ui", "new_task", *source_args,)["task_id"]
-task_args = ("--task-id", task_id, *source_args)
-
-run_cli(
-    "ui", "start_task", *task_args,
-    "--workflow", "text2cad",
-    "--target-instance-id", instances["target"]["instance_id"],
-    "--output-dir", tempfile.mkdtemp(prefix="reagent-box-"),
-    "--objective", "Create a solid 10 mm × 10 mm × 10 mm box at the origin.",
-)
-
-saved = run_cli("ui", "save", *task_args,)["result"]["last_saved_checkpoint"]
-print(saved["saved_to"])
-
-end = run_cli("ui", "end_task", *task_args)
-print(end["result"]["reason"])
+session_dir = Path(tempfile.mkdtemp(prefix="reagent-box-"))
+run_cli("launch", "--role", "target", "--freecad-exe", str(freecad_dir / "bin" / "FreeCAD.exe"))
+try:
+    run_cli("open", "--session-dir", str(session_dir))
+    run_cli(
+        "task", "text2cad",
+        "--session-dir", str(session_dir),
+        "--prompt", "Create a solid 10 mm x 10 mm x 10 mm box at the origin.",
+        "--run",
+    )
+    saved = run_cli("save")
+    print(saved["path"])
+finally:
+    run_cli("close")
+    run_cli("stop", "--role", "target", "--quit")
 ```
 
 ## License

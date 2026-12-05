@@ -1,339 +1,179 @@
-"""FreeCAD GUI entry point for the embedded CAD agent."""
+"""Minimal FreeCAD GUI workbench registering Target, Source, and Stop host bridges."""
 
-import os
+from __future__ import annotations
+
+from typing import Any
 
 import FreeCAD as App
 import FreeCADGui as Gui
-from PySide import QtCore, QtWidgets
 
 
 class _RoleController:
-    """Hold the shared role state and GUI dependencies for FreeCAD callbacks."""
+    """Hold the active bridge and GUI dependencies across FreeCAD exec() callbacks."""
 
-    def __init__(self, app, gui, qt_core, qt_widgets, os_mod):
+    def __init__(self, app: Any, gui: Any) -> None:
         self._app = app
         self._gui = gui
-        self._qt_core = qt_core
-        self._qt_widgets = qt_widgets
-        self._os = os_mod
-        self._bridge = None
-        self._role_label = None
-        self._bootstrap_timer = None
-        self._bootstrap_attempts = 0
-        self._cli_managed = self._os.environ.get("REAGENT_CLI_MANAGED") == "1"
-        self._user_cfg_source = self._os.environ.get("REAGENT_USER_CFG_SOURCE", "").strip() or None
-        self._stop_scheduled = False
-        raw_timeout = self._os.environ.get("REAGENT_BOOTSTRAP_TIMEOUT", "").strip()
-        try:
-            bootstrap_timeout = float(raw_timeout) if raw_timeout else 30.0
-        except ValueError:
-            bootstrap_timeout = 30.0
-        bootstrap_timeout = min(max(bootstrap_timeout, 30.0), 300.0)
-        self._bootstrap_max_attempts = max(300, int(bootstrap_timeout * 10))
+        self._bridge: Any = None
+        self._role_label: Any = None
+        self._panel: Any = None
+        self._bridge_stopping = False
 
-    def selected_role(self):
-        return self._bridge.role if self._bridge is not None and self._bridge.running else None
+    def selected_role(self) -> str | None:
+        """Return the currently bound role, if any."""
+        return self._bridge.role if self._bridge is not None else None
 
-    def start_bootstrap(self):
-        role = self._os.environ.get("REAGENT_BOOTSTRAP_ROLE", "").strip().lower()
-        if role not in ("source", "target") or self._bootstrap_timer is not None:
-            return
-        mw = self._gui.getMainWindow()
-        timer = self._qt_core.QTimer(mw) if mw is not None else self._qt_core.QTimer()
-        timer.setInterval(100)
-        timer.timeout.connect(lambda: self._try_bootstrap(role))
-        self._bootstrap_timer = timer
-        timer.start()
+    def select_role(self, role: str | None = None) -> None:
+        """Bind this window from a role command or the startup environment."""
+        import os
 
-    def _try_bootstrap(self, role):
-        self._bootstrap_attempts += 1
-        window = self._gui.getMainWindow()
-        ready = (
-            window is not None
-            and window.isVisible()
-            and "REAgentWorkbench" in self._gui.listWorkbenches()
-        )
-        if not ready:
-            if self._bootstrap_attempts >= self._bootstrap_max_attempts and self._bootstrap_timer is not None:
-                self._bootstrap_timer.stop()
-                self._bootstrap_timer = None
-                self._app.Console.PrintError("[REAgent] Timed out waiting for FreeCAD main window during role bootstrap.\n")
-            return
-        if self._bootstrap_timer is not None:
-            self._bootstrap_timer.stop()
-            self._bootstrap_timer = None
-        if self.select_role(role, interactive=False) and role == "source":
-            self.open_panel()
-
-    def _controls_for_role(self, role):
-        controls = {"cli_stop_role": lambda params: self._cli_stop_role(role, params)}
-        if role == "source":
-            controls.update({
-                "cli_ui_action": lambda params: self._require_source_manager().cli_ui_action(params),
-                "cli_ui_wait": lambda params: self._require_source_manager().cli_ui_wait(params),
-                "cli_exec_command": lambda params: self._require_source_manager().cli_exec_command(params),
-            })
-        return controls
-
-    def _require_source_manager(self):
-        if self.selected_role() != "source":
-            raise RuntimeError("Window is not bound as source")
-        window = self._gui.getMainWindow()
-        manager = self._source_controller(window)
-        if manager is None:
-            self.open_panel()
-            manager = self._source_controller(window)
-        if manager is None:
-            raise RuntimeError("Source task panel is unavailable")
-        return manager
-
-    def select_role(self, role, *, interactive=True):
+        interactive = role is not None
         if not interactive:
-            workbench = self._gui.activeWorkbench()
-            target_wb = self._gui.listWorkbenches().get("REAgentWorkbench")
-            if workbench is None or workbench is not target_wb:
-                self._gui.activateWorkbench("REAgentWorkbench")
-        bridge = self._bridge
-        if self.selected_role() != role:
-            from REAgent.host.process_state import assert_role_release
-            from REAgent.host.server import BridgeServer
+            role = os.environ.get("REAGENT_BOOTSTRAP_ROLE")
+            if role not in ("source", "target"):
+                return
+            self._gui.activateWorkbench("REAgentWorkbench")
 
+        from PySide import QtCore, QtWidgets
+
+        from REAgent.host.dispatch import QtMainThreadDispatcher
+        from REAgent.host.server import BridgeServer
+        from REAgent.protocol import HOST
+
+        window = self._gui.getMainWindow()
+        current = self.selected_role()
+        if current is not None and current != role:
+            msg = f"Cannot bind as {role}: already bound as {current}"
+            if interactive:
+                QtWidgets.QMessageBox.warning(window, "REAgent", msg)
+            else:
+                self._app.Console.PrintError(f"[REAgent] {msg}\n")
+            return
+
+        if current is None:
+            bridge = BridgeServer(
+                role,
+                dispatcher=QtMainThreadDispatcher(QtCore),
+                app=self._app,
+                gui=self._gui,
+                on_stop=self.stop,
+            )
             try:
-                assert_role_release()
-                bridge = BridgeServer(
-                    role,
-                    assert_release=self._assert_release,
-                    controls=self._controls_for_role(role),
-                    ping_extra={
-                        "cli_managed": self._cli_managed,
-                        "user_cfg_source": self._user_cfg_source,
-                    },
-                )
-                bridge.start()
-            except (OSError, RuntimeError) as exc:
+                msg = bridge.start()
+            except OSError as exc:
                 if interactive:
-                    self._qt_widgets.QMessageBox.critical(
-                        self._gui.getMainWindow(), "REAgent",
-                        f"Cannot select this window as {role.title()}:\n{exc}",
-                    )
+                    QtWidgets.QMessageBox.critical(window, "REAgent", f"Cannot bind {role.title()}:\n{exc}")
                 else:
                     self._app.Console.PrintError(f"[REAgent] Cannot bind {role}: {exc}\n")
-                return False
+                return
             self._bridge = bridge
+            self._app.Console.PrintMessage(f"[REAgent] {msg}\n")
 
         if self._role_label is None:
-            window = self._gui.getMainWindow()
-            self._role_label = self._qt_widgets.QLabel(window)
+            self._role_label = QtWidgets.QLabel(window)
             window.statusBar().addPermanentWidget(self._role_label)
 
-        color = "#2563eb" if bridge.role == "source" else "#059669"
-        self._role_label.setText(f"REAgent: {bridge.role.upper()} · {bridge.host}:{bridge.port}")
+        color = "#2563eb" if role == "source" else "#059669"
+        self._role_label.setText(f"REAgent: {role.upper()} · {HOST}:{self._bridge.port}")
         self._role_label.setStyleSheet(f"font-weight: bold; color: {color};")
         self._role_label.show()
-        return True
 
-    def _clear_stop_state(self):
-        self._stop_scheduled = False
-        if self._bridge is not None:
-            self._bridge.set_stopping(False)
+        if role == "target" and os.environ.get("REAGENT_CLI_MANAGED") != "1":
+            if self._panel is None:
+                from REAgent.gui.panel import TargetPanel
 
-    def _cleanup_temp_docs(self, cleanup_temp_docs, cleanup_session_ids=None):
-        if cleanup_temp_docs and self._cli_managed:
-            from REAgent.host.process_state import cleanup_unmodified_temp_docs
-            cleanup_unmodified_temp_docs(session_ids=cleanup_session_ids, gui=self._gui)
+                self._panel = TargetPanel(window)
+            self._panel.show()
+            self._panel.raise_()
 
-    def _cli_stop_role(self, expected_role, params):
-        if self.selected_role() != expected_role:
-            raise RuntimeError(f"Window is not bound as {expected_role}")
-        if self._stop_scheduled:
-            raise RuntimeError("Role stop is already in progress")
-        quit_after = bool(params.get("quit", False))
-        cleanup_temp_docs = bool(params.get("cleanup_temp_docs", False))
-        raw_session_ids = params.get("cleanup_session_ids")
-        cleanup_session_ids = None
-        if raw_session_ids is not None:
-            if (not isinstance(raw_session_ids, list)
-                    or not all(isinstance(item, str) and item for item in raw_session_ids)):
-                raise ValueError("cleanup_session_ids must be a list of non-empty strings")
-            cleanup_session_ids = set(raw_session_ids)
-        if quit_after and not self._cli_managed:
-            raise RuntimeError("Cannot quit a FreeCAD window that was not launched by REAgent CLI")
-        window = self._gui.getMainWindow()
-        manager = self._source_controller(window) if expected_role == "source" else None
-        if self._bridge is not None:
-            self._bridge.set_stopping(True)
-        if manager is not None:
-            try:
-                result = manager.cli_stop_role(
-                    quit=quit_after,
-                    before_native_close=(
-                        (lambda: self._cleanup_temp_docs(cleanup_temp_docs, cleanup_session_ids))
-                        if quit_after
-                        else None
-                    ),
-                    on_stop_aborted=self._clear_stop_state,
-                )
-            except Exception:
-                self._clear_stop_state()
-                raise
-            if not isinstance(result, dict) or not result.get("stop_accepted"):
-                self._clear_stop_state()
-            return result
-        from REAgent.host.process_state import assert_role_release
-        try:
-            assert_role_release()
-        except Exception:
-            self._clear_stop_state()
-            raise
-        self._stop_scheduled = True
+    def _close_unmodified_temp_docs(self, opened_docs: tuple[Any, ...]) -> None:
+        for doc in opened_docs:
+            name = next((name for name, live in self._app.listDocuments().items() if live is doc), None)
+            if name is None or doc.FileName:
+                continue
+            if any(not title.startswith("[REAgent:") for title in (*doc.UndoNames, *doc.RedoNames)):
+                continue
+            self._app.closeDocument(name)
 
-        def finish():
-            try:
-                if quit_after:
-                    assert_role_release()
-                    self._cleanup_temp_docs(cleanup_temp_docs, cleanup_session_ids)
-                    accepted = bool(window.close()) if window is not None else True
-                    if accepted:
-                        self._stop_now()
-                        self._stop_scheduled = False
-                    else:
-                        self._clear_stop_state()
-                else:
-                    self._stop_now()
-                    self._stop_scheduled = False
-            except Exception as exc:
-                self._app.Console.PrintError(f"[REAgent] cli_stop_role stop failed: {exc}\n")
-                self._clear_stop_state()
-
-        self._qt_core.QTimer.singleShot(0, finish)
-        return {
-            "stop_accepted": True,
-            "role": expected_role,
-            "quit_requested": quit_after,
-            "last_confirmed_stage": "accepted",
-        }
-
-    def open_panel(self):
-        window = self._gui.getMainWindow()
-        manager = self._source_controller(window)
-        if manager is None:
-            from REAgent.host.settings import read_profiles, save_profiles
-            from REAgent.ui.source_window import SourceWindowController
-
-            manager = SourceWindowController(
-                window, self._stop_now, read_settings=read_profiles, save_settings=save_profiles
-            )
-            window._reagent_source_controller = manager
-        manager.show()
-
-    def stop(self):
-        window = self._gui.getMainWindow()
-        manager = self._source_controller(window)
-        if manager is not None:
-            manager.request_close("release")
+    def stop(
+        self, quit_app: bool = False, opened_docs: tuple[Any, ...] = (), *, close_target: bool = False,
+    ) -> None:
+        """Stop the bridge after the panel finishes closing or detaching its session."""
+        if self._bridge_stopping:
             return
-        try:
-            self._stop_now()
-        except RuntimeError as exc:
-            self._qt_widgets.QMessageBox.warning(window, "REAgent", str(exc))
+        self._bridge_stopping = True
+        window = self._gui.getMainWindow()
 
-    def _stop_now(self):
-        if self._bridge is not None:
+        def complete() -> None:
+            self._bridge_stopping = False
+            if quit_app:
+                self._close_unmodified_temp_docs(opened_docs)
+            panel, self._panel = self._panel, None
+            if panel is not None:
+                window.removeDockWidget(panel)
+                panel.hide()
+                panel.deleteLater()
             self._bridge.stop()
             self._bridge = None
-        if self._role_label is not None:
-            try:
-                self._role_label.hide()
-            except RuntimeError:
-                pass
+            self._role_label.hide()
+            self._app.Console.PrintMessage("[REAgent] Bridge stopped.\n")
+            if quit_app:
+                window.close()
 
-    @staticmethod
-    def _source_controller(window):
-        return getattr(window, "_reagent_source_controller", None)
-
-    def _assert_release(self):
-        from REAgent.host.process_state import assert_role_release
-
-        assert_role_release()
-        if self.selected_role() != "source":
-            return
-        manager = self._source_controller(self._gui.getMainWindow())
-        if manager is not None:
-            manager.assert_release()
+        if self._panel is not None:
+            self._panel.request_shutdown(complete, close_target=close_target)
+        else:
+            complete()
 
 
-class SourceBridgeCommand:
-    def __init__(self, controller):
+class _RoleCommand:
+    def __init__(self, controller: _RoleController, role: str) -> None:
         self._controller = controller
+        self._role = role
 
-    def GetResources(self):
-        return {
-            "MenuText": "Source",
-            "ToolTip": "Use this window as the read-only Source, or reopen its task panel",
-        }
+    def GetResources(self) -> dict[str, str]:
+        label = self._role.title()
+        return {"MenuText": label, "ToolTip": f"Bind this FreeCAD window as REAgent {label}"}
 
-    def IsActive(self):
-        return self._controller.selected_role() in (None, "source")
-
-    def Activated(self):
-        if self._controller.selected_role() == "source" or self._controller.select_role("source"):
-            self._controller.open_panel()
-
-
-class TargetBridgeCommand:
-    def __init__(self, controller):
-        self._controller = controller
-
-    def GetResources(self):
-        return {
-            "MenuText": "Target",
-            "ToolTip": "Use this visible FreeCAD window as the editable Target",
-        }
-
-    def IsActive(self):
+    def IsActive(self) -> bool:
         return self._controller.selected_role() is None
 
-    def Activated(self):
-        self._controller.select_role("target")
+    def Activated(self) -> None:
+        self._controller.select_role(self._role)
 
 
-class StopBridgeCommand:
-    def __init__(self, controller):
+class _StopCommand:
+    def __init__(self, controller: _RoleController) -> None:
         self._controller = controller
 
-    def GetResources(self):
-        return {
-            "MenuText": "Stop",
-            "ToolTip": "Release the Source or Target role from this window",
-        }
+    def GetResources(self) -> dict[str, str]:
+        return {"MenuText": "Stop", "ToolTip": "Stop the active REAgent bridge"}
 
-    def IsActive(self):
-        return self._controller.selected_role() is not None
+    def IsActive(self) -> bool:
+        return self._controller.selected_role() is not None and not self._controller._bridge_stopping
 
-    def Activated(self):
-        self._controller.stop()
+    def Activated(self) -> None:
+        self._controller.stop(close_target=True)
 
 
 class REAgentWorkbench(Gui.Workbench):
-    MenuText = "REAgent"
-    ToolTip = "Build editable FreeCAD parts from STP, STL, DXF drawings, images or text"
+    """Minimal FreeCAD workbench exposing Target, Source, and Stop commands."""
 
-    def Initialize(self):
-        commands = [
-            "REAgentSource",
-            "REAgentTarget",
-            "REAgentStop",
-        ]
+    MenuText = "REAgent"
+    ToolTip = "REAgent CAD reconstruction host"
+
+    def Initialize(self) -> None:
+        commands = ["REAgentTarget", "REAgentSource", "REAgentStop"]
         self.appendToolbar("REAgent", commands)
         self.appendMenu("REAgent", commands)
 
-    def GetClassName(self):
+    def GetClassName(self) -> str:
         return "Gui::PythonWorkbench"
 
 
-_controller = _RoleController(App, Gui, QtCore, QtWidgets, os)
-Gui.addCommand("REAgentSource", SourceBridgeCommand(_controller))
-Gui.addCommand("REAgentTarget", TargetBridgeCommand(_controller))
-Gui.addCommand("REAgentStop", StopBridgeCommand(_controller))
+_controller = _RoleController(App, Gui)
+Gui.addCommand("REAgentTarget", _RoleCommand(_controller, "target"))
+Gui.addCommand("REAgentSource", _RoleCommand(_controller, "source"))
+Gui.addCommand("REAgentStop", _StopCommand(_controller))
 Gui.addWorkbench(REAgentWorkbench())
-_controller.start_bootstrap()
+_controller.select_role()

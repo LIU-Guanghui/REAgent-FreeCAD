@@ -1,0 +1,273 @@
+"""Native FreeCAD property reflection, symmetric JSON codecs, and geometry summaries."""
+
+from __future__ import annotations
+
+import math
+from typing import Any
+
+from REAgent.errors import CadError, ProtocolError
+from REAgent.tools import normalize_str_list
+
+_READONLY_FLAGS = frozenset({"ReadOnly", "Immutable", "Output"})
+_INTERNAL_PROPS = frozenset({"Shape", "Proxy", "ExpressionEngine", "Tip", "Origin", "Visibility", "Label2", "PlacementList"})
+_INTS = frozenset({"App::PropertyInteger", "App::PropertyIntegerConstraint"})
+_FLOATS = frozenset({
+    "App::PropertyFloat",
+    "App::PropertyFloatConstraint",
+    "App::PropertyLength",
+    "App::PropertyDistance",
+    "App::PropertyAngle",
+    "App::PropertyQuantity",
+    "App::PropertyQuantityConstraint",
+    "App::PropertyArea",
+    "App::PropertyVolume",
+})
+_VECTORS = frozenset({"App::PropertyVector", "App::PropertyDirection"})
+_SUPPORTED_TYPES = _INTS | _FLOATS | _VECTORS | {
+    "App::PropertyBool",
+    "App::PropertyString",
+    "App::PropertyEnumeration",
+    "App::PropertyPlacement",
+    "App::PropertyLink",
+    "App::PropertyLinkList",
+    "App::PropertyLinkSub",
+    "App::PropertyLinkSubList",
+    "App::PropertyStringList",
+}
+
+
+def _vec_exact(vector: Any) -> list[float]:
+    return [vector.x, vector.y, vector.z]
+
+
+def _vec(vector: Any) -> list[float]:
+    return [round(component, 6) for component in _vec_exact(vector)]
+
+
+def _is_writable(obj: Any, prop: str, ptype: str) -> bool:
+    if ptype not in _SUPPORTED_TYPES or prop in _INTERNAL_PROPS:
+        return False
+    if prop == "Group" and obj.TypeId != "PartDesign::Boolean":
+        return False
+    if not _READONLY_FLAGS.isdisjoint(obj.getPropertyStatus(prop)) or "ReadOnly" in obj.getEditorMode(prop):
+        return False
+    return not any(path == prop or path.startswith(f"{prop}.") for path, _ in obj.ExpressionEngine)
+
+
+def writable_properties(obj: Any) -> list[str]:
+    """Return sorted properties supported for both reading and writing."""
+    return sorted(prop for prop in obj.PropertiesList if _is_writable(obj, prop, obj.getTypeIdOfProperty(prop)))
+
+
+def _link_sub_to_json(value: Any) -> dict[str, Any] | None:
+    match value:
+        case None:
+            return None
+        case obj, [*subs]:
+            return {"object": obj.Name, "subelements": [sub for sub in subs if sub]}
+    raise CadError("invalid_link_sub", "Expected a FreeCAD (object, subelements) pair")
+
+
+def _property_to_json(ptype: str, val: Any) -> Any:
+    if ptype == "App::PropertyLink":
+        return val.Name if val is not None else None
+    if ptype == "App::PropertyLinkList":
+        return [item.Name for item in val if item is not None]
+    if ptype == "App::PropertyLinkSub":
+        return _link_sub_to_json(val)
+    if ptype == "App::PropertyLinkSubList":
+        return [_link_sub_to_json(pair) for pair in val if pair is not None]
+    if ptype in _VECTORS:
+        return _vec_exact(val)
+    if ptype == "App::PropertyPlacement":
+        rot = val.Rotation
+        axis = _vec_exact(rot.Axis)
+        if axis == [0.0, 0.0, 0.0]:
+            axis = [0.0, 0.0, 1.0]
+        return {"position": _vec_exact(val.Base), "axis": axis, "angle_deg": math.degrees(rot.Angle)}
+    if ptype in _FLOATS and not isinstance(val, (int, float)):
+        return val.Value
+    return val
+
+
+def inspect_properties(obj: Any) -> list[dict[str, Any]]:
+    """Return metadata and symmetric JSON values for all writable properties."""
+    rows: list[dict[str, Any]] = []
+    for prop in sorted(obj.PropertiesList):
+        ptype = obj.getTypeIdOfProperty(prop)
+        if not _is_writable(obj, prop, ptype):
+            continue
+        row: dict[str, Any] = {
+            "name": prop,
+            "type": ptype,
+            "value": _property_to_json(ptype, getattr(obj, prop)),
+            "doc": obj.getDocumentationOfProperty(prop),
+        }
+        if ptype == "App::PropertyEnumeration":
+            row["enum"] = obj.getEnumerationsOfProperty(prop)
+        rows.append(row)
+    return rows
+
+
+def resolve_object(doc: Any, name: str) -> Any:
+    """Look up a document object by its native name."""
+    obj = doc.getObject(name)
+    if obj is None:
+        raise CadError("object_not_found", f"Object {name!r} not found", details={"available": sorted(o.Name for o in doc.Objects)})
+    return obj
+
+
+def resolve_link_sub(doc: Any, raw: Any) -> tuple[Any, list[str]] | None:
+    """Resolve a null, whole-object name, or structured subelement reference."""
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        return resolve_object(doc, raw), [""]
+    if not (isinstance(raw, dict) and isinstance(raw.get("object"), str)):
+        raise ProtocolError("invalid_link_sub", f"LinkSub expects object name or {{'object', 'subelements'}}, got {raw!r}")
+    target = resolve_object(doc, raw["object"])
+    raw_subs = raw.get("subelements")
+    subs = normalize_str_list(raw_subs) if raw_subs is not None else []
+    return target, subs or [""]
+
+
+def _finite_float(val: Any, context: str) -> float:
+    if type(val) is bool or not isinstance(val, (int, float)):
+        raise CadError("invalid_property_value", f"Expected numeric value for {context}, got {val!r}")
+    out = float(val)
+    if not math.isfinite(out):
+        raise CadError("invalid_property_value", f"Non-finite numeric value for {context}: {val!r}")
+    return out
+
+
+def _vec3_floats(val: Any, context: str) -> tuple[float, float, float]:
+    if not isinstance(val, list) or len(val) != 3:
+        raise CadError("invalid_property_value", f"{context} must be a 3-element numeric list, got {val!r}")
+    return (_finite_float(val[0], context), _finite_float(val[1], context), _finite_float(val[2], context))
+
+
+def _convert_value(doc: Any, obj: Any, prop: str, ptype: str, val: Any) -> Any:
+    if ptype == "App::PropertyBool" and isinstance(val, bool):
+        return val
+    if ptype == "App::PropertyString" and isinstance(val, str):
+        return val
+    if ptype in _INTS and type(val) is int:
+        return val
+    if ptype in _FLOATS:
+        return val if isinstance(val, str) else _finite_float(val, prop)
+    if ptype == "App::PropertyEnumeration":
+        allowed = obj.getEnumerationsOfProperty(prop)
+        if val not in allowed:
+            raise CadError("invalid_enum", f"Invalid enum value {val!r} for '{prop}'", details={"allowed": allowed})
+        return val
+    if ptype in _VECTORS:
+        import FreeCAD as App
+
+        return App.Vector(*_vec3_floats(val, prop))
+    if ptype == "App::PropertyPlacement" and isinstance(val, dict) and {"position", "axis", "angle_deg"} <= val.keys():
+        import FreeCAD as App
+
+        pos = _vec3_floats(val["position"], f"{prop}.position")
+        axis = _vec3_floats(val["axis"], f"{prop}.axis")
+        angle = _finite_float(val["angle_deg"], f"{prop}.angle_deg")
+        if axis == (0.0, 0.0, 0.0) and angle != 0.0:
+            raise CadError("invalid_property_value", f"{prop} rotation with a nonzero angle requires a nonzero axis")
+        rotation = App.Rotation() if angle == 0.0 else App.Rotation(App.Vector(*axis), angle)
+        return App.Placement(App.Vector(*pos), rotation)
+    if ptype == "App::PropertyLink" and (val is None or isinstance(val, str)):
+        return None if val is None else resolve_object(doc, val)
+    if ptype == "App::PropertyLinkList":
+        return [resolve_object(doc, name) for name in normalize_str_list(val)]
+    if ptype == "App::PropertyStringList":
+        return normalize_str_list(val)
+    if ptype == "App::PropertyLinkSub":
+        return resolve_link_sub(doc, val)
+    if ptype == "App::PropertyLinkSubList":
+        if isinstance(val, str):
+            val = [val]
+        if isinstance(val, list) and all(item is not None for item in val):
+            return [resolve_link_sub(doc, item) for item in val]
+    raise CadError("invalid_property_value", f"Invalid value {val!r} for {ptype} property '{prop}'")
+
+
+def apply_properties(doc: Any, obj: Any, properties: dict[str, Any]) -> None:
+    """Validate and write each property within the caller's native transaction."""
+    order = sorted(properties, key=lambda key: 0 if key == "AttachmentSupport" else 1 if key == "MapMode" else 2)
+    for prop in order:
+        if prop not in obj.PropertiesList:
+            raise CadError("unknown_property", f"Unknown property '{prop}' on {obj.TypeId}", details={"writable_properties": writable_properties(obj)})
+        ptype = obj.getTypeIdOfProperty(prop)
+        if not _is_writable(obj, prop, ptype):
+            raise CadError("readonly_property", f"Property '{prop}' on {obj.TypeId} is read-only", details={"writable_properties": writable_properties(obj)})
+        setattr(obj, prop, _convert_value(doc, obj, prop, ptype, properties[prop]))
+
+
+def object_bbox(obj: Any) -> dict[str, Any] | None:
+    """Return millimeter BoundBox summary for Shape or Mesh objects."""
+    shape = getattr(obj, "Shape", None)
+    if shape is not None and not shape.isNull():
+        return _bbox_summary(shape.BoundBox)
+    mesh = getattr(obj, "Mesh", None)
+    if mesh is not None and (facets := mesh.CountFacets) > 0:
+        summary = _bbox_summary(mesh.BoundBox)
+        summary["facets"] = facets
+        return summary
+    return None
+
+
+def _bbox_summary(bb: Any) -> dict[str, Any]:
+    mins = [bb.XMin, bb.YMin, bb.ZMin]
+    maxs = [bb.XMax, bb.YMax, bb.ZMax]
+    return {
+        "min": [round(value, 4) for value in mins],
+        "max": [round(value, 4) for value in maxs],
+        "size_mm": [round(hi - lo, 4) for lo, hi in zip(mins, maxs)],
+        "unit": "mm",
+    }
+
+
+def _face_summary(index: int, face: Any) -> dict[str, Any]:
+    surface = face.Surface
+    surface_type = type(surface).__name__
+    row: dict[str, Any] = {
+        "ref": f"Face{index}",
+        "type": surface_type,
+        "center": _vec(face.CenterOfMass),
+        "area": round(face.Area, 6),
+    }
+    if surface_type == "Plane":
+        row["normal"] = _vec(face.normalAt(0, 0))
+    if hasattr(surface, "Axis") and hasattr(surface, "Radius"):
+        row["axis"] = _vec(surface.Axis)
+        row["radius"] = round(surface.Radius, 6)
+        if hasattr(surface, "Center"):
+            row["axis_point"] = _vec(surface.Center)
+    return row
+
+
+def _edge_summary(index: int, edge: Any) -> dict[str, Any]:
+    curve, vertices = edge.Curve, edge.Vertexes
+    row: dict[str, Any] = {
+        "ref": f"Edge{index}",
+        "type": type(curve).__name__,
+        "length": round(edge.Length, 6),
+    }
+    if len(vertices) >= 2:
+        row["start"] = _vec(vertices[0].Point)
+        row["end"] = _vec(vertices[-1].Point)
+    if hasattr(curve, "Center") and hasattr(curve, "Radius"):
+        row["center"] = _vec(curve.Center)
+        row["radius"] = round(curve.Radius, 6)
+    return row
+
+
+def list_geometry_page(
+    obj: Any, kind: str, *, offset: int, limit: int | None,
+) -> tuple[int, list[dict[str, Any]]]:
+    """Slice 1-based Face or Edge handles before building their summaries."""
+    shape = getattr(obj, "Shape", None)
+    if shape is None or shape.isNull():
+        return 0, []
+    seq, summarize = (shape.Faces, _face_summary) if kind == "faces" else (shape.Edges, _edge_summary)
+    stop = None if limit is None else offset + max(0, limit)
+    return len(seq), [summarize(i, item) for i, item in enumerate(seq[offset:stop], offset + 1)]

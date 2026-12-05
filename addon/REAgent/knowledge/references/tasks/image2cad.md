@@ -1,5 +1,13 @@
-# Image to CAD
+Read when: Reconstructing from pinned reference image(s) (`image2cad`).
 
-Inspect the selected reference images for silhouettes, proportions and visible features. Transfer a known dimension only to geometry with the same established scale and projection. When the scale of a key plane is unknown, ask for a dimension visible on that plane or use a user-authorized estimate and mark it unconfirmed. Explain relevant perspective and concealed geometry.
+## Task Strategy (`image2cad`)
 
-Build one editable solid. For each key visible feature, cite the relevant input image and the current Target observation. Cite a current Target view that shows the features being compared. Match the input viewpoint when possible and account for perspective when interpreting differences. Check explicitly supplied dimensions against native readback, and record approximate agreement and unresolved shape or scale.
+1. **Analyze pinned images**: study all pinned reference images attached to the initial prompt (preserved across compaction) for overall silhouette, symmetry, feature proportions, through-holes, bosses, ribs, and blends.
+2. **Respect scale & perspective**: no Source CAD file exists. Only transfer an explicit numeric dimension across geometry sharing a clear common scale/plane; account for camera perspective foreshortening and hidden back/bottom faces.
+3. **Handle unknown scale conservatively**: if absolute physical scale or critical occluded dimensions are missing and unspecified by the user prompt, ask the user for clarification—or if instructed to proceed, state a clean baseline scale explicitly as an unconfirmed assumption.
+
+## Verification & Delivery Rules (`image2cad`)
+
+- **Visual viewpoint matching**: render Target with a matched `cad_render(mode="single", view=...)` (orthogonal view or octant corner `iso_x{p|m}_y{p|m}_z{p|m}`, e.g. `iso_xp_ym_zp`) closely approximating the reference photograph's angle, plus `cad_render(mode="four_view")` (and extra `single` views if needed) to verify silhouette, relative ratios, and overall 3D placement against the pinned image(s).
+- **Explicit check**: verify any user-supplied dimensions cleanly via `cad_inspect(object_name=...)` and `bbox.size_mm`.
+- **Final report**: state verified user-specified dimensions, estimated proportions, and concealed back/internal geometry assumptions explicitly.

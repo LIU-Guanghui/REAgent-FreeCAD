@@ -14,7 +14,7 @@
         <workbench>
             <name>REAgent</name>
             <version>0.0.1</version>
-            <description>Source task panel with an embedded model/CAD loop and a separately bound Target window.</description>
+            <description>Target control panel with an embedded model/CAD loop and an optional read-only Source window.</description>
             <classname>REAgentWorkbench</classname>
             <subdirectory>./</subdirectory>
             <freecadmin>1.1</freecadmin>

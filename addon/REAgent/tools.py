@@ -1,0 +1,261 @@
+"""Seven unified CAD primitive schemas and LLM-boundary argument normalization."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+import re
+from typing import Any
+
+from REAgent.errors import ProtocolError
+
+_TOPO_SUB_RE = re.compile(r"(?:[A-Za-z_][A-Za-z0-9_]*\.)*(?:Face|Edge|Vertex)[1-9][0-9]*")
+
+CAD_RENDER_VIEWS: tuple[str, ...] = (
+    "front",
+    "back",
+    "left",
+    "right",
+    "top",
+    "bottom",
+    "isometric",
+    "iso_xp_yp_zp",
+    "iso_xp_yp_zm",
+    "iso_xp_ym_zp",
+    "iso_xp_ym_zm",
+    "iso_xm_yp_zp",
+    "iso_xm_yp_zm",
+    "iso_xm_ym_zp",
+    "iso_xm_ym_zm",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ToolSpec:
+    """Metadata and JSON schema for a single generic CAD primitive."""
+
+    description: str
+    input_schema: dict[str, Any]
+
+
+_REV_PROP = {
+    "type": "string",
+    "description": "Required when referencing FaceN/EdgeN/VertexN subelements; must match latest cad_inspect rev.",
+}
+
+TOOLS_BY_NAME: dict[str, ToolSpec] = {
+    "cad_inspect": ToolSpec(
+        description="Inspect document feature tree, writable property metadata, BoundBox, or paginated 1-based faces/edges.",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "object_name": {"type": "string", "description": "Optional object name; omit to list document tree."},
+                "geometry": {"type": "string", "enum": ["faces", "edges"], "description": "Optional subelement list kind."},
+                "offset": {"type": "integer", "minimum": 0, "description": "Optional 0-based start index when reading faces/edges."},
+                "limit": {"type": "integer", "minimum": 1, "description": "Optional maximum item count when reading faces/edges."},
+                "workspace": {"type": "string", "enum": ["target", "source"], "default": "target", "description": "Workspace role to inspect."},
+            },
+            "additionalProperties": False,
+        },
+    ),
+    "cad_render": ToolSpec(
+        description="Render single view, 4-view orthographic grid, or paired Source/Target views.",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "mode": {"type": "string", "enum": ["single", "four_view", "paired"], "default": "four_view"},
+                "view": {
+                    "type": "string",
+                    "enum": ["four_view", *CAD_RENDER_VIEWS],
+                    "default": "isometric",
+                    "description": "Camera direction for single/paired render ('four_view' is only valid with mode='paired'; iso_x{p|m}_y{p|m}_z{p|m} places eye in that +/- octant).",
+                },
+                "workspace": {"type": "string", "enum": ["target", "source"], "default": "target", "description": "Workspace role for single/four_view render."},
+            },
+            "additionalProperties": False,
+        },
+    ),
+    "cad_create": ToolSpec(
+        description="Create a native CAD object/feature and apply properties in one transaction.",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "type_id": {"type": "string"},
+                "name": {"type": "string"},
+                "properties": {"type": "object"},
+                "parent": {"type": "string"},
+                "rev": _REV_PROP,
+                "intent": {"type": "string"},
+            },
+            "required": ["type_id", "name"],
+            "additionalProperties": False,
+        },
+    ),
+    "cad_modify": ToolSpec(
+        description="Modify writable properties on an existing object in place inside one transaction.",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "properties": {"type": "object"},
+                "rev": _REV_PROP,
+                "intent": {"type": "string"},
+            },
+            "required": ["name", "properties"],
+            "additionalProperties": False,
+        },
+    ),
+    "cad_sketch": ToolSpec(
+        description="Create a constrained Sketch or update existing sketch driving constraints in one transaction.",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "support": {"description": "Origin plane name, object name, or {object, subelements}."},
+                "geometry": {"type": "array", "items": {"type": "object"}},
+                "constraints": {"type": "array", "items": {"type": "object"}},
+                "external_geometry": {"type": "array"},
+                "update_constraints": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                    "description": "In-place update list of {index, value} for existing sketch driving constraints.",
+                },
+                "parent": {"type": "string"},
+                "rev": _REV_PROP,
+                "intent": {"type": "string"},
+            },
+            "required": ["name"],
+            "additionalProperties": False,
+        },
+    ),
+    "cad_delete": ToolSpec(
+        description="Delete an object from the active Target document in one transaction.",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "rev": _REV_PROP,
+                "intent": {"type": "string"},
+            },
+            "required": ["name"],
+            "additionalProperties": False,
+        },
+    ),
+    "cad_history": ToolSpec(
+        description="Undo or redo the latest session-owned transaction on the Target document.",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["undo", "redo"]},
+            },
+            "required": ["action"],
+            "additionalProperties": False,
+        },
+    ),
+}
+
+
+def _parse_sequence_text(text: str) -> list[Any] | None:
+    stripped = text.strip()
+    if not stripped.startswith("["):
+        return None
+
+    try:
+        return json.loads(stripped)
+    except json.JSONDecodeError:
+        return None
+
+
+def normalize_str_list(raw: Any) -> list[str]:
+    """Normalize a string, JSON array text, or list of strings into a list of strings."""
+
+    if isinstance(raw, str):
+        items = _parse_sequence_text(raw)
+        if items is None:
+            return [raw]
+    elif isinstance(raw, list):
+        items = raw
+    else:
+        raise ProtocolError("invalid_tool_args", f"Expected subelement name or list, got {raw!r}")
+
+    if not all(isinstance(item, str) for item in items):
+        raise ProtocolError("invalid_tool_args", f"Subelement list must contain strings, got {raw!r}")
+    return list(items)
+
+
+def has_topology_subelements(value: Any) -> bool:
+    """Return True if a subelements field contains a FaceN, EdgeN, or VertexN reference."""
+
+    if isinstance(value, dict):
+        for field, item in value.items():
+            if field == "subelements":
+                if isinstance(item, str):
+                    parsed = _parse_sequence_text(item)
+                    item = [item] if parsed is None else parsed
+                if isinstance(item, list) and any(
+                    isinstance(sub, str) and _TOPO_SUB_RE.fullmatch(sub.strip()) for sub in item
+                ):
+                    return True
+            elif has_topology_subelements(item):
+                return True
+    elif isinstance(value, list):
+        return any(has_topology_subelements(item) for item in value)
+
+    return False
+
+
+def normalize_tool_args(name: str, args: Any) -> dict[str, Any]:
+    """Validate a tool's argument dictionary against its schema."""
+
+    spec = TOOLS_BY_NAME.get(name)
+    if spec is None:
+        raise ProtocolError("unknown_tool", f"Unknown CAD tool '{name}'", details={"tools": sorted(TOOLS_BY_NAME)})
+
+    if not isinstance(args, dict):
+        raise ProtocolError("invalid_tool_args", f"Field 'args' must be dict, got {type(args).__name__}")
+
+    out = dict(args)
+    schema_props = spec.input_schema["properties"]
+    extra = sorted(set(out) - set(schema_props))
+
+    if extra:
+        raise ProtocolError("invalid_tool_args", f"Unexpected parameter(s) for '{name}': {', '.join(extra)}")
+
+    for req in spec.input_schema.get("required", ()):
+        if req not in out or out[req] is None:
+            raise ProtocolError("invalid_tool_args", f"Missing required parameter '{req}' for '{name}'")
+
+    for field, fschema in schema_props.items():
+        if field not in out:
+            continue
+        val = out[field]
+        ftype = fschema.get("type")
+        if ftype == "object" and not isinstance(val, dict):
+            raise ProtocolError("invalid_tool_args", f"Field '{field}' must be dict, got {type(val).__name__}")
+        elif ftype == "array" and not isinstance(val, list):
+            raise ProtocolError("invalid_tool_args", f"Field '{field}' must be list, got {type(val).__name__}")
+        elif ftype == "integer" and type(val) is not int:
+            raise ProtocolError("invalid_tool_args", f"Field '{field}' must be int, got {type(val).__name__}")
+        elif ftype == "string":
+            if not isinstance(val, str):
+                raise ProtocolError("invalid_tool_args", f"Field '{field}' must be str, got {type(val).__name__}")
+            if "enum" in fschema and val not in fschema["enum"]:
+                raise ProtocolError("invalid_tool_args", f"Field '{field}' must be one of {fschema['enum']}, got {val!r}")
+
+    if name == "cad_sketch":
+        if "update_constraints" in out:
+            forbidden = [k for k in ("support", "geometry", "constraints", "external_geometry", "parent") if k in out]
+            if forbidden:
+                raise ProtocolError("invalid_tool_args", f"cad_sketch 'update_constraints' cannot be combined with {', '.join(forbidden)}")
+            updates = out["update_constraints"]
+            if not updates:
+                raise ProtocolError("invalid_tool_args", "cad_sketch 'update_constraints' must be a non-empty list")
+            for item in updates:
+                if not isinstance(item, dict) or type(item.get("index")) is not int:
+                    raise ProtocolError("invalid_tool_args", "Each update_constraints entry requires integer 'index'")
+        else:
+            for req in ("support", "geometry", "constraints"):
+                if req not in out:
+                    raise ProtocolError("invalid_tool_args", f"Missing required parameter '{req}' for '{name}'")
+
+    return out

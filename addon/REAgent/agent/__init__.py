@@ -1,1 +1,1 @@
-"""Agent components; importing creates no live resources."""
+"""Linear CAD-agnostic AgentLoop and Append-only compaction."""

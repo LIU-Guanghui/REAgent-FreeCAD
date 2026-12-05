@@ -1,231 +1,138 @@
-"""CLI argument parser and JSON envelope dispatcher for `python -m REAgent`."""
+"""Parse and dispatch CLI commands with a uniform JSON envelope."""
 
 from __future__ import annotations
 
 import argparse
+from contextlib import redirect_stdout
 import json
-import sys
 from pathlib import Path
-from typing import Any
+import sys
+from typing import Any, Callable, Sequence, TextIO
 
-from REAgent.application.control import COMMAND_GROUP, GROUP_COMMANDS, envelope, resolve_command
-from REAgent.application.remote import error_payload
-from .client import exec_flow, exec_modeling, ui_action
-from .launcher import start_instances, stop_instances
-from .runner import run_script
-
-
-def _load_json_arg(raw: str | None, args_file: str | None, label: str = "args") -> dict[str, Any]:
-    if raw is not None and args_file is not None:
-        raise ValueError(f"Pass either --{label} or --{label}-file, not both")
-    if args_file is not None:
-        data = json.loads(Path(args_file).read_text(encoding="utf-8"))
-    elif raw is not None:
-        data = json.loads(raw)
-    else:
-        return {}
-    if not isinstance(data, dict):
-        raise ValueError(f"--{label} must decode to a JSON object")
-    return data
+from REAgent.cli.commands import RunReceipt, cmd_call, cmd_close, cmd_compare, cmd_open, cmd_run, cmd_save, cmd_status, cmd_task
+from REAgent.cli.launcher import launch_instances, stop_instances
+from REAgent.client.prompts import WORKFLOWS
+from REAgent.errors import ProtocolError, REAgentError
 
 
-def _build_parser(group: str, command: str) -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog=f"python -m REAgent {command}")
-    if command == "start_instances":
-        parser.add_argument("--freecad-exe", default=None)
-        parser.add_argument("--user-cfg", default=None)
-        parser.add_argument("--timeout", type=float, default=30.0)
-        parser.add_argument("--no-reuse", action="store_true")
-    elif command == "stop_instances":
-        parser.add_argument("--role", choices=("both", "source", "target"), default="both")
-        parser.add_argument("--quit", action="store_true")
-        parser.add_argument("--timeout", type=float, default=30.0)
-        parser.add_argument("--no-cleanup-temp-docs", action="store_true")
-    elif command == "run_script":
-        parser.add_argument("script_path")
-        keep_group = parser.add_mutually_exclusive_group()
-        keep_group.add_argument("--keep-open", dest="keep_open", action="store_true", default=None)
-        keep_group.add_argument("--no-keep-open", dest="keep_open", action="store_false")
-    elif group == "ui":
-        parser.add_argument("--args", default=None)
-        parser.add_argument("--args-file", default=None)
-        parser.add_argument("--source-instance-id", default=None)
-        if command == "stop_role":
-            parser.add_argument("--role", choices=("source", "target"), default=None)
-            parser.add_argument("--timeout", type=float, default=30.0)
-            parser.add_argument("--target-instance-id", default=None)
-            return parser
-        if command == "new_task":
-            return parser
-        parser.add_argument("--task-id", default=None)
-        if command == "status":
-            return parser
-        parser.add_argument("--wait", choices=("idle", "dispatched"), default="idle")
-        parser.add_argument("--timeout", type=float, default=300.0)
-        if command == "start_task":
-            parser.add_argument("--model", default=None)
-            parser.add_argument("--workflow", default=None)
-            parser.add_argument("--source-path", default=None)
-            parser.add_argument("--paths", nargs="+", default=None)
-            parser.add_argument("--output-dir", default=None)
-            parser.add_argument("--objective", default=None)
-            parser.add_argument("--document", default=None)
-            parser.add_argument("--observation-policy", default=None)
-            parser.add_argument("--linear-tolerance-mm", type=float, default=None)
-            parser.add_argument("--angular-tolerance-deg", type=float, default=None)
-            parser.add_argument("--target-instance-id", default=None)
-        elif command == "send":
-            parser.add_argument("--model", default=None)
-            parser.add_argument("--text", default=None)
-        elif command == "compare":
-            parser.add_argument("--options", default=None)
-            parser.add_argument("--view-request", default=None)
-    elif group == "flow":
-        parser.add_argument("--task-id", default=None)
-        parser.add_argument("--timeout", type=float, default=180.0)
-        parser.add_argument("--args", default=None)
-        parser.add_argument("--args-file", default=None)
-        parser.add_argument("--source-instance-id", default=None)
-        if command in ("agent_ping", "agent_open_session"):
-            parser.add_argument("--workflow", default=None)
-        if command == "agent_open_session":
-            parser.add_argument("--source-path", default=None)
-            parser.add_argument("--paths", nargs="+", default=None)
-            parser.add_argument("--output-dir", default=None)
-            parser.add_argument("--document", default=None)
-            parser.add_argument("--observation-policy", default=None)
-            parser.add_argument("--linear-tolerance-mm", type=float, default=None)
-            parser.add_argument("--angular-tolerance-deg", type=float, default=None)
-            parser.add_argument("--target-instance-id", default=None)
-    else:
-        parser.add_argument("--task-id", default=None)
-        parser.add_argument("--timeout", type=float, default=180.0)
-        parser.add_argument("--args", default=None)
-        parser.add_argument("--args-file", default=None)
-        parser.add_argument("--source-instance-id", default=None)
-    return parser
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        raise ProtocolError("invalid_arguments", message)
 
 
-def main(argv: list[str] | None = None) -> int:
-    tokens = list(sys.argv[1:] if argv is None else argv)
-    if not tokens or tokens[0] in ("-h", "--help"):
-        help_payload = {
-            "usage": "python -m REAgent [<group>] <command> [options]",
-            "groups": {k: list(v) for k, v in GROUP_COMMANDS.items()},
-        }
-        print(json.dumps(help_payload, ensure_ascii=False, indent=2))
+def _call(op: str, *, args: str | None = None, args_file: str | None = None, **options: Any) -> dict[str, Any]:
+    raw = Path(args_file).read_text(encoding="utf-8") if args_file is not None else args
+    params = {} if raw is None else json.loads(raw)
+    if not isinstance(params, dict):
+        raise ProtocolError("invalid_arguments", "JSON arguments must decode to a JSON object")
+    return cmd_call(op, params=params, **options)
+
+
+def _add_model_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--model", dest="config_path", help="Path to models.json or model.json")
+    parser.add_argument("--profile", dest="profile_name", help="Named profile from ~/.reagent/models.json")
+    parser.add_argument("--provider")
+    parser.add_argument("--model-name", dest="model")
+    parser.add_argument("--base-url")
+    parser.add_argument("--protocol")
+    parser.add_argument("--max-steps", type=int)
+
+
+def _build_parser() -> tuple[argparse.ArgumentParser, list[str]]:
+    root = _Parser(prog="python -m REAgent", description="REAgent FreeCAD CLI")
+    sub = root.add_subparsers(dest="command", metavar="<command>", required=True)
+
+    def add(name: str, description: str, handler: Callable[..., Any]) -> argparse.ArgumentParser:
+        parser = sub.add_parser(name, help=description, description=description, argument_default=argparse.SUPPRESS)
+        parser.set_defaults(handler=handler)
+        return parser
+
+    launch = add("launch", "Launch or reuse idle FreeCAD instances", launch_instances)
+    launch.add_argument("--role", choices=("both", "target", "source"))
+    launch.add_argument("--freecad-exe", help="Executable path for a new window (or set FREECAD_EXE)")
+    launch.add_argument("--user-cfg", help="Target configuration file")
+    launch.add_argument("--timeout", type=float)
+    launch.add_argument("--no-reuse", dest="reuse", action="store_false")
+
+    stop = add("stop", "Stop host bridges and optionally quit CLI-managed windows", stop_instances)
+    stop.add_argument("--role", choices=("both", "target", "source"))
+    stop.add_argument("--quit", dest="quit_app", action="store_true")
+    stop.add_argument("--timeout", type=float)
+    stop.add_argument("--no-cleanup-temp-docs", dest="cleanup_temp_docs", action="store_false")
+
+    add("status", "Show host status and the active logical session", cmd_status)
+
+    chat = add("open", "Start a pure chat without binding a CAD document", cmd_open)
+    chat.add_argument("--session-dir", help="Remember an output directory for a later task")
+
+    task = add("task", "Start a CAD reconstruction workflow in the active chat", cmd_task)
+    task.add_argument("workflow", choices=sorted(WORKFLOWS))
+    task.add_argument("--source-path")
+    task.add_argument("--images", nargs="+")
+    task.add_argument("--prompt")
+    task.add_argument("--run", dest="run_after", action="store_true")
+    task.add_argument("--session-dir")
+    _add_model_args(task)
+
+    run = add("run", "Run a chat/task turn or compact conversation history", cmd_run)
+    run.add_argument("--prompt")
+    run.add_argument("--compact", action="store_true", help="Compact the active conversation history")
+    _add_model_args(run)
+
+    compare = add("compare", "Export comparison PNGs", cmd_compare)
+    compare.add_argument("--mode", choices=("single", "four_view", "paired"))
+    compare.add_argument("--view")
+    compare.add_argument("--out-dir")
+
+    save = add("save", "Save the bound Target document to .FCStd", cmd_save)
+    save.add_argument("--path")
+
+    add("close", "Release active session bindings and finish its journal", cmd_close)
+
+    call = add("call", "Execute a direct CAD primitive or session_save", _call)
+    call.add_argument("op")
+    args = call.add_mutually_exclusive_group()
+    args.add_argument("--args")
+    args.add_argument("--args-file")
+    call.add_argument("--workspace", choices=("target", "source"))
+    return root, list(sub.choices)
+
+
+def _envelope(ok: bool, command: str | None, result: Any = None, error: dict[str, Any] | None = None) -> dict[str, Any]:
+    return {"ok": ok, "command": command, "result": result, "error": error}
+
+
+def main(argv: Sequence[str] | None = None, *, stream: TextIO | None = None) -> int:
+    """Print JSON for commands and argument errors, or plain text for --help."""
+    if stream is None:
+        sys.stdout.reconfigure(encoding="utf-8", errors="strict")
+        stream = sys.stdout
+    tokens = sys.argv[1:] if argv is None else argv
+    parser, commands = _build_parser()
+    if not tokens:
+        print(json.dumps(_envelope(True, "help", {"commands": commands}), ensure_ascii=False, indent=2), file=stream)
         return 0
 
-    group: str | None = None
-    if tokens[0] in GROUP_COMMANDS:
-        group = tokens[0]
-        if len(tokens) < 2 or tokens[1] in ("-h", "--help"):
-            print(json.dumps({"group": group, "commands": list(GROUP_COMMANDS[group])}, ensure_ascii=False, indent=2))
-            return 0 if len(tokens) > 1 else 2
-        command = tokens[1]
-        rest = tokens[2:]
-    else:
-        command = tokens[0]
-        rest = tokens[1:]
-
     try:
-        resolved_group = resolve_command(command, group)
-        parser = _build_parser(resolved_group, command)
-        ns = parser.parse_args(rest)
+        with redirect_stdout(stream):
+            options = vars(parser.parse_args(tokens))
+    except ProtocolError as exc:
+        print(json.dumps(_envelope(False, None, error=exc.to_dict()), ensure_ascii=False, indent=2), file=stream)
+        return 2
+    except SystemExit:
+        return 0
 
-        if command == "start_instances":
-            out = start_instances(
-                freecad_exe=ns.freecad_exe,
-                user_cfg=ns.user_cfg,
-                timeout=ns.timeout,
-                reuse=not ns.no_reuse,
-            )
-        elif command == "stop_instances":
-            out = stop_instances(
-                role=ns.role,
-                quit=ns.quit,
-                timeout=ns.timeout,
-                cleanup_temp_docs=not ns.no_cleanup_temp_docs,
-            )
-        elif command == "run_script":
-            out = run_script(ns.script_path, keep_open=ns.keep_open)
-        elif resolved_group == "ui":
-            args = _load_json_arg(ns.args, ns.args_file)
-            if command == "start_task":
-                for key, val in (
-                    ("workflow", ns.workflow),
-                    ("source_path", ns.source_path),
-                    ("paths", ns.paths),
-                    ("output_dir", ns.output_dir),
-                    ("objective", ns.objective),
-                    ("document", ns.document),
-                    ("observation_policy", ns.observation_policy),
-                    ("linear_tolerance_mm", ns.linear_tolerance_mm),
-                    ("angular_tolerance_deg", ns.angular_tolerance_deg),
-                ):
-                    if val is not None:
-                        args[key] = val
-            elif command == "send" and ns.text is not None:
-                args["text"] = ns.text
-            elif command == "compare":
-                if ns.options is not None:
-                    args["options"] = json.loads(ns.options)
-                if ns.view_request is not None:
-                    args["view_request"] = json.loads(ns.view_request)
-            out = ui_action(
-                command,
-                task_id=getattr(ns, "task_id", None),
-                args=args,
-                model=getattr(ns, "model", None),
-                wait=getattr(ns, "wait", "idle"),
-                timeout=getattr(ns, "timeout", 300.0),
-                source_instance_id=ns.source_instance_id,
-                target_instance_id=getattr(ns, "target_instance_id", None),
-                role=getattr(ns, "role", None),
-            )
-        elif resolved_group == "flow":
-            args = _load_json_arg(ns.args, ns.args_file)
-            if command == "agent_open_session":
-                for key, val in (
-                    ("source_path", ns.source_path),
-                    ("paths", ns.paths),
-                    ("output_dir", ns.output_dir),
-                    ("document", ns.document),
-                    ("observation_policy", ns.observation_policy),
-                    ("linear_tolerance_mm", ns.linear_tolerance_mm),
-                    ("angular_tolerance_deg", ns.angular_tolerance_deg),
-                ):
-                    if val is not None:
-                        args[key] = val
-            out = exec_flow(
-                command,
-                args,
-                workflow=getattr(ns, "workflow", None),
-                task_id=ns.task_id,
-                timeout=ns.timeout,
-                source_instance_id=ns.source_instance_id,
-                target_instance_id=getattr(ns, "target_instance_id", None),
-            )
+    command = options.pop("command")
+    handler = options.pop("handler")
+    try:
+        result = handler(**options)
+        if isinstance(result, RunReceipt):
+            envelope = _envelope(result.ok, command, result.result, result.error)
         else:
-            args = _load_json_arg(ns.args, ns.args_file)
-            out = exec_modeling(
-                command,
-                args,
-                task_id=ns.task_id,
-                timeout=ns.timeout,
-                source_instance_id=ns.source_instance_id,
-            )
-    except SystemExit as exc:
-        return int(exc.code) if isinstance(exc.code, int) else 2
-    except Exception as exc:
-        resolved = COMMAND_GROUP.get(command, group or "unknown")
-        out = envelope(
-            ok=False,
-            group=resolved,
-            command=command,
-            result=None,
-            error=error_payload(exc),
-        )
-
-    print(json.dumps(out, ensure_ascii=False, indent=2))
-    return 0 if out.get("ok") else 1
+            envelope = _envelope(True, command, result)
+    except REAgentError as exc:
+        envelope = _envelope(False, command, error=exc.to_dict())
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        envelope = _envelope(False, command, error={"code": "cli_error", "message": str(exc)})
+    print(json.dumps(envelope, ensure_ascii=False, indent=2), file=stream)
+    return 0 if envelope["ok"] else 1

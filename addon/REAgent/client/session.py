@@ -1,0 +1,563 @@
+"""Unified CAD session controller shared by GUI and CLI."""
+
+from __future__ import annotations
+
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import tempfile
+from typing import Any, Callable, Sequence
+import uuid
+
+from REAgent.agent.contracts import AgentConfig, AgentEvent, AgentResult
+from REAgent.agent.loop import AgentLoop
+from REAgent.client.bridge import BridgeClient
+from REAgent.client.executor import CadToolExecutor, NoOpToolExecutor, render_paired_views
+from REAgent.client.journal import SessionJournal
+from REAgent.client.prompts import WORKFLOWS, build_system_prompt, build_task_prompt
+from REAgent.client.store import CliStateStore
+from REAgent.errors import CadError, ConfigError, ModelError, ProtocolError, REAgentError
+from REAgent.model.contracts import Attachment, ModelClient, ToolDef, Usage
+from REAgent.protocol import DEFAULT_MODEL_EXT, SessionBinding
+from REAgent.tools import TOOLS_BY_NAME
+
+__all__ = ["CadSession"]
+
+
+class CadSession:
+    """Manage a logical chat and its optional Target and Source CAD bindings."""
+
+    def __init__(
+        self,
+        target: BridgeClient,
+        *,
+        source: BridgeClient | None = None,
+        model: ModelClient | None = None,
+        agent_config: AgentConfig | None = None,
+        persist_state: bool = True,
+    ) -> None:
+        self.target = target
+        self.source = source
+        self.model = model
+        self.agent_config = agent_config or AgentConfig()
+        self._store = CliStateStore(enabled=persist_state)
+        self._reset_state()
+
+    def _reset_state(self) -> None:
+        self._session_id: str | None = None
+        self.workflow: str | None = None
+        self.session_dir: Path | None = None
+        self.target_binding: SessionBinding | None = None
+        self.source_binding: SessionBinding | None = None
+        self.source_info: dict[str, Any] | None = None
+        self.warnings: list[dict[str, Any]] = []
+        self.reference_images: list[dict[str, Any]] = []
+        self.saved_path: str | None = None
+        self._pending_task_prompt: str | None = None
+        self._task_goal: str | None = None
+        self._journal: SessionJournal | None = None
+        self._loop: AgentLoop | None = None
+        self._usage = Usage()
+
+    def detach(self) -> None:
+        """Clear the local session after remote host shutdown."""
+        self._reset_state()
+
+    @property
+    def chat_active(self) -> bool:
+        return self._session_id is not None
+
+    @property
+    def persist_state(self) -> bool:
+        """Report whether the CLI state store is enabled."""
+        return self._store.enabled
+
+    @property
+    def state_dir(self) -> Path | None:
+        """Return the temporary CLI state directory when persistence is enabled."""
+        return self._store.dir_for(self._session_id)
+
+    @staticmethod
+    def default_task_dir(workflow: str, parent: str | Path | None = None) -> Path:
+        """Choose a new task subdirectory under the given or default output root."""
+        root = Path(parent) if parent is not None else Path(tempfile.gettempdir()) / "reagent_sessions"
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        return root.resolve() / f"sess_{workflow}_{stamp}_{uuid.uuid4().hex[:6]}"
+
+    def default_save_path(self) -> Path | None:
+        """Suggest a model path inside the task directory when one is available."""
+        if self.session_dir is not None and self.target_binding is not None:
+            return self.session_dir / f"{self.target_binding.document}{DEFAULT_MODEL_EXT}"
+        return None
+
+    def start_chat(self, *, session_dir: str | Path | None = None) -> dict[str, Any]:
+        """Start a logical chat and optionally remember the future task directory."""
+        previous_id = self._store.active_session_id()
+        previous = self._store.load_session(previous_id)
+        if self.target_binding is not None or (previous is not None and previous.get("target") is not None):
+            raise CadError("session_active", "Close the active CAD session before starting a new chat")
+        self._reset_state()
+        self.session_dir = Path(session_dir).resolve() if session_dir is not None else None
+        self._init_loop()
+        self._session_id = uuid.uuid4().hex[:12]
+        self._persist_session()
+        self._store.activate(self._session_id)
+        self._store.cleanup(previous_id)
+        return self.status()
+
+    @staticmethod
+    def _validate_workflow_inputs(
+        workflow: str,
+        source_path: str | None,
+        reference_images: Sequence[str] | None,
+    ) -> None:
+        if workflow not in WORKFLOWS:
+            raise ConfigError("invalid_workflow", f"Unsupported workflow {workflow!r}")
+        source_exts = {"stp2cad": (".stp", ".step"), "stl2cad": (".stl",), "drawing2cad": (".dxf",)}
+        if workflow in source_exts:
+            if not source_path or not source_path.strip():
+                raise ConfigError("invalid_workflow_input", f"Workflow '{workflow}' requires 'source_path'")
+            ext = Path(source_path).suffix.lower()
+            if ext not in source_exts[workflow]:
+                raise ConfigError(
+                    "invalid_workflow_input",
+                    f"Workflow '{workflow}' requires {source_exts[workflow]} source file, got {ext!r}",
+                )
+        elif source_path is not None:
+            raise ConfigError("invalid_workflow_input", f"Workflow '{workflow}' does not accept a Source CAD file")
+        if workflow == "image2cad" and not reference_images:
+            raise ConfigError("invalid_workflow_input", "Workflow 'image2cad' requires at least one reference image")
+
+    def start_task(
+        self,
+        workflow: str,
+        *,
+        source_path: str | None = None,
+        reference_images: Sequence[str] | None = None,
+        user_prompt: str = "",
+        session_dir: str | Path | None = None,
+    ) -> dict[str, Any]:
+        """Prepare a CAD task on the same logical session and preserve chat history."""
+        session_id = self._session_id
+        if session_id is None:
+            raise CadError("no_active_session", "Start a chat before starting a CAD task")
+        if self.workflow is not None:
+            raise CadError("task_already_active", f"Session already has active workflow '{self.workflow}'")
+        self._validate_workflow_inputs(workflow, source_path, reference_images)
+        if source_path is not None and self.source is None:
+            raise ConfigError("missing_source_bridge", "Source file requires a Source BridgeClient")
+
+        previous_dir, previous_loop, previous_usage = self.session_dir, self._loop, self._usage
+        task_dir = Path(session_dir).resolve() if session_dir is not None else self.session_dir or self.default_task_dir(workflow)
+        task_dir.mkdir(parents=True, exist_ok=True)
+        target_binding = source_binding = None
+        try:
+            target = self.target.open_session(
+                session_id=session_id,
+                session_dir=str(task_dir),
+                reference_images=reference_images,
+            )
+            target_binding = target["binding"]
+            if source_path is not None:
+                source = self.source.open_session(
+                    session_id=session_id, session_dir=str(task_dir), source_path=source_path,
+                )
+                source_binding = source["binding"]
+                self.source_info = source["source_info"]
+                self.warnings = source["warnings"]
+
+            self.target_binding = target_binding
+            self.source_binding = source_binding
+            self.reference_images = target["reference_images"]
+            self.workflow = workflow
+            self.session_dir = task_dir
+            self._task_goal = user_prompt.strip() or f"Workflow: {workflow}"
+            self._pending_task_prompt = self._task_prompt(user_prompt)
+            self._journal = SessionJournal(task_dir / "journal.json", reset=True)
+            self._init_loop()
+            self._persist_session()
+        except Exception:
+            for client, binding in ((self.source, source_binding), (self.target, target_binding)):
+                if binding is not None:
+                    try:
+                        client.close_session(binding)
+                    except REAgentError:
+                        pass
+            self._reset_state()
+            self._session_id = session_id
+            self.session_dir, self._loop, self._usage = previous_dir, previous_loop, previous_usage
+            raise
+
+        self._journal.set_meta(workflow=workflow, source_path=source_path, usage=self.status()["usage"])
+        self._journal.record("task", f"Started task: {workflow}", workflow=workflow, source_path=source_path)
+        return self.status()
+
+    def attach(
+        self,
+        *,
+        session_dir: str | Path | None = None,
+        require_source: bool = True,
+        allow_source_offline: bool = False,
+        ping: Callable[[BridgeClient], dict[str, Any]] | None = None,
+        closing: bool = False,
+    ) -> dict[str, Any]:
+        """Resume the active CLI session, checking its recorded CAD bindings."""
+        session_id = self._store.active_session_id()
+        if session_id is None:
+            raise CadError("no_active_session", "No active CLI session")
+        data = self._store.load_session(session_id)
+        if data is None or data.get("session_id") != session_id or "target" not in data:
+            raise CadError("session_mismatch", "Active CLI session does not match its stored session metadata")
+
+        workflow = data.get("workflow")
+        if workflow is not None and (not isinstance(workflow, str) or workflow not in WORKFLOWS):
+            raise ConfigError("invalid_workflow", f"Unsupported stored workflow {workflow!r}")
+        target = self._stored_binding(data, "target", session_id)
+        source = self._stored_binding(data, "source", session_id) if require_source else None
+        if target is None and (workflow is not None or data.get("source") is not None):
+            raise CadError("session_mismatch", "Stored CAD task requires a Target binding")
+
+        target_binding = target
+        source_binding = None
+        warnings = data.get("warnings") or []
+        if target is not None and not closing:
+            target_binding = self._match_live(self.target, target, ping)
+        if source is not None:
+            try:
+                source_binding = source if closing else self._match_live(self.source, source, ping)
+            except CadError as exc:
+                if not allow_source_offline or exc.code not in ("bridge_connect_error", "bridge_io_error"):
+                    raise
+                warnings = [*warnings, {"code": "source_offline", "message": "The bound Source bridge is offline"}]
+
+        stored_dir = data.get("session_dir")
+        bound_dir = target_binding.session_dir if target_binding is not None else None
+        active_dir = Path(bound_dir or stored_dir).resolve() if bound_dir or stored_dir else None
+        if active_dir is not None and any(
+            value is not None and Path(value).resolve() != active_dir for value in (stored_dir, session_dir)
+        ):
+            raise CadError("session_mismatch", f"Session directory does not match the active directory {active_dir}")
+
+        self._reset_state()
+        self._session_id = session_id
+        self.session_dir = active_dir if active_dir is not None else (Path(session_dir).resolve() if session_dir is not None else None)
+        self.workflow = workflow
+        self.target_binding = target_binding
+        self.source_binding = source_binding
+        self.warnings = warnings
+        self.source_info = data.get("source_info")
+        self.reference_images = data.get("reference_images") or []
+        self.saved_path = data.get("saved_path")
+        self._pending_task_prompt = data.get("pending_task_prompt")
+        self._task_goal = data.get("task_goal")
+        if isinstance(data.get("usage"), dict):
+            self._usage = Usage.from_dict(data["usage"])
+        if workflow is not None and self.session_dir is not None:
+            self._journal = SessionJournal(self.session_dir / "journal.json")
+        self._init_loop()
+        self._reload_conversation()
+        return self.status()
+
+    @staticmethod
+    def _stored_binding(data: dict[str, Any], role: str, session_id: str) -> SessionBinding | None:
+        raw = data.get(role)
+        if raw is None:
+            return None
+        try:
+            binding = SessionBinding.from_dict(raw)
+        except ProtocolError as exc:
+            raise CadError("session_mismatch", f"Invalid stored {role.title()} binding: {exc}") from None
+        if binding.role != role or binding.session_id != session_id:
+            raise CadError("session_mismatch", f"Stored {role.title()} binding does not match the active CLI session")
+        return binding
+
+    @staticmethod
+    def _match_live(
+        client: BridgeClient | None,
+        stored: SessionBinding,
+        ping: Callable[[BridgeClient], dict[str, Any]] | None,
+    ) -> SessionBinding:
+        if client is None:
+            raise CadError("source_not_bound", "Stored session requires a Source bridge")
+        status = client.ping() if ping is None else ping(client)
+        raw = status.get("binding")
+        live = SessionBinding.from_dict(raw) if raw is not None else None
+        if live is None or live.role != stored.role or not CliStateStore.binding_matches(stored, live):
+            raise CadError("session_mismatch", f"Live {stored.role.title()} binding does not match the active CLI session")
+        return live
+
+    def _handle_event(self, event: AgentEvent, listener: Callable[[AgentEvent], None] | None) -> None:
+        if self._journal is not None:
+            step = event.step or None
+            if event.kind == "assistant_message" and (text := event.data["text"].strip()):
+                self._journal.record("assistant", text, step=step)
+            elif event.kind == "compacted":
+                stage = event.data["stage"]
+                self._journal.record("compacted", f"Context compacted ({stage})", step=step, stage=stage)
+            elif event.kind in ("warning", "error"):
+                self._journal.record(event.kind, event.data["message"], step=step)
+        if listener is not None:
+            if event.kind == "tool_end" and event.data.get("has_attachments"):
+                event = AgentEvent(event.kind, event.step, {**event.data, "images": self.list_images()})
+            listener(event)
+
+    def _prepare_loop_for_turn(self) -> AgentLoop:
+        if not self.chat_active:
+            raise CadError("no_active_session", "No active chat or Target session")
+        if self.model is None:
+            raise ConfigError("missing_model_client", "This session requires a configured model client")
+        if self._loop is None:
+            self._init_loop()
+            self._reload_conversation()
+        return self._loop
+
+    def run(
+        self,
+        user_text: str = "",
+        *,
+        on_event: Callable[[AgentEvent], None] | None = None,
+        cancel: Any = None,
+    ) -> AgentResult:
+        """Run a user turn and persist the updated history and journal."""
+        loop = self._prepare_loop_for_turn()
+        prompt = user_text.strip()
+        journal_prompt = prompt
+        pending = self._pending_task_prompt
+        attachments: Sequence[Attachment] = ()
+        if pending:
+            journal_prompt = prompt or self._task_goal
+            prompt = f"{pending}\n\n{prompt}" if prompt else pending
+            attachments = self._load_reference_attachments()
+            before_len = len(loop.messages)
+            before_last = loop.messages[-1] if loop.messages else None
+        elif not prompt:
+            raise ConfigError("empty_prompt", "Enter a prompt when there is no pending task")
+
+        if self._journal is not None and journal_prompt:
+            self._journal.record("user", journal_prompt)
+        result = loop.run(prompt, attachments=attachments, on_event=lambda ev: self._handle_event(ev, on_event), cancel=cancel)
+        if pending and (
+            len(loop.messages) != before_len or (loop.messages and loop.messages[-1] is not before_last)
+        ):
+            self._pending_task_prompt = None
+        if self._journal is not None:
+            self._journal.set_meta(usage=loop.usage.to_dict())
+            summary = f"Run {result.status} in {result.steps} step(s)"
+            if result.error:
+                summary = f"{summary}: {result.error}"
+            self._journal.record("run_finished", summary, status=result.status)
+        self._store.persist_conversation(self._session_id, loop.messages, loop.usage)
+        self._persist_session()
+        return result
+
+    def compact(self, *, on_event: Callable[[AgentEvent], None] | None = None, cancel: Any = None) -> bool:
+        """Compact older history and persist the updated conversation."""
+        loop = self._prepare_loop_for_turn()
+        try:
+            changed = loop.compact(reason="manual", on_event=lambda ev: self._handle_event(ev, on_event), cancel=cancel)
+        except ModelError as exc:
+            if exc.code == "nothing_to_compact":
+                return False
+            raise
+        if changed and self._journal is not None:
+            self._journal.set_meta(usage=loop.usage.to_dict())
+            self._journal.flush()
+        self._store.persist_conversation(self._session_id, loop.messages, loop.usage)
+        self._persist_session()
+        return changed
+
+    def render(self, *, workspace: str = "target", mode: str = "four_view", view: str = "isometric") -> dict[str, Any]:
+        """Render workspace views for direct export."""
+        if mode == "paired":
+            summary, attachments = render_paired_views(self._binding_for("source"), self._binding_for("target"), view=view)
+            return {"content": summary, "attachments": attachments}
+        return self.call("cad_render", {"mode": mode, "view": view}, workspace=workspace)
+
+    def call(self, op: str, params: dict[str, Any] | None = None, *, workspace: str = "target") -> dict[str, Any]:
+        """Call a bound workspace directly, routing model saves through save()."""
+        if workspace not in ("target", "source"):
+            raise ProtocolError("invalid_workspace", f"Unsupported workspace {workspace!r}")
+        if op == "session_save":
+            if workspace == "source":
+                raise ProtocolError("role_forbidden", "session_save is forbidden on Source")
+            return self.save((params or {}).get("path"))
+        client, binding = self._binding_for(workspace)
+        return client.call(op, params, binding=binding)
+
+    def save(self, path: str | Path | None = None) -> dict[str, Any]:
+        """Save the Target model and update only its recorded save path."""
+        target_binding = self._require_target()
+        output = self.default_save_path() if path is None else path
+        if output is None or (isinstance(output, str) and not output.strip()):
+            raise ProtocolError("invalid_save_path", "Provide a model save path")
+        result = self.target.call("session_save", {"path": os.path.abspath(output)}, binding=target_binding)
+        self.saved_path = result["path"]
+        if self._journal is not None:
+            self._journal.set_meta(saved_path=self.saved_path)
+            self._journal.record("saved", f"Saved model: {Path(self.saved_path).name}", path=self.saved_path)
+        self._store.update_saved_path(self._session_id, self.saved_path)
+        return result
+
+    def close(self) -> dict[str, Any]:
+        """Release this session's bindings and clean up its temporary CLI state."""
+        closed: dict[str, Any] = {}
+        for role, client, binding in (
+            ("source", self.source, self.source_binding), ("target", self.target, self.target_binding),
+        ):
+            if binding is None:
+                continue
+            try:
+                closed[role] = client.close_session(binding)
+            except REAgentError as exc:
+                if role == "target" and exc.code == "no_active_session":
+                    closed[role] = {"ended": False, "already_closed": True}
+                elif role == "source" or exc.code in ("bridge_connect_error", "instance_changed", "session_mismatch"):
+                    closed[f"{role}_error"] = str(exc)
+                else:
+                    raise
+            if role == "source":
+                self.source_binding = None
+        if self._journal is not None:
+            self._journal.record("session_closed", "Session closed")
+        self._store.cleanup(self._session_id)
+        self._reset_state()
+        return closed
+
+    def update_model(self, model: ModelClient | None, agent_config: AgentConfig | None = None) -> None:
+        """Update the existing loop's model and configuration while it is idle."""
+        self.model = model
+        if agent_config is not None:
+            self.agent_config = agent_config
+        if self._loop is not None:
+            if model is not None:
+                self._loop._model = model
+            self._loop.config = self.agent_config
+            self._loop.last_usage = None
+
+    def status(self) -> dict[str, Any]:
+        """Return the logical session, workspace bindings, and usage for display."""
+        usage = self._loop.usage if self._loop is not None else self._usage
+        last_usage = self._loop.last_usage if self._loop is not None else None
+        return {
+            "chat_active": self.chat_active,
+            "session_id": self._session_id,
+            "workflow": self.workflow,
+            "session_dir": str(self.session_dir) if self.session_dir is not None else None,
+            "target": self.target_binding.to_dict() if self.target_binding is not None else None,
+            "source": self.source_binding.to_dict() if self.source_binding is not None else None,
+            "source_info": self.source_info,
+            "warnings": self.warnings,
+            "reference_images": self.reference_images,
+            "saved_path": self.saved_path,
+            "usage": usage.to_dict(),
+            "last_usage": last_usage.to_dict() if last_usage is not None else None,
+        }
+
+    def list_images(self) -> list[dict[str, str]]:
+        """List reference images and captured renders in display order."""
+        entries = []
+        for item in self.reference_images:
+            path = Path(item["path"])
+            if path.is_file():
+                entries.append({"label": item.get("label") or path.name, "path": str(path), "kind": "reference"})
+        if self.workflow is not None and self.session_dir is not None:
+            for png in sorted((self.session_dir / "renders").glob("*.png")):
+                entries.append({"label": png.stem, "path": str(png), "kind": "render"})
+        return entries
+
+    def _require_target(self) -> SessionBinding:
+        if self.target_binding is None:
+            raise CadError("no_active_session", "No Target session is bound")
+        return self.target_binding
+
+    def _binding_for(self, workspace: str) -> tuple[BridgeClient, SessionBinding]:
+        if workspace == "target":
+            return self.target, self._require_target()
+        if self.source is None or self.source_binding is None:
+            raise CadError("source_not_bound", "No active Source session is bound")
+        return self.source, self.source_binding
+
+    def _task_prompt(self, user_prompt: str = "") -> str:
+        if self.workflow is None:
+            return ""
+        return build_task_prompt(
+            self.workflow, user_prompt,
+            source_info=self.source_info,
+            warnings=self.warnings,
+            has_source=self.source_binding is not None,
+        )
+
+    def _snapshot_provider(self) -> str:
+        snapshot = {"target": self.call("cad_inspect")}
+        if self.source_binding is not None:
+            snapshot["source"] = self.call("cad_inspect", workspace="source")
+        return json.dumps(snapshot, ensure_ascii=False)
+
+    def _init_loop(self) -> None:
+        previous = self._loop
+        model = self.model if previous is None or self.model is not None else previous._model
+        if model is None:
+            return
+        if self.target_binding is not None:
+            executor = CadToolExecutor(
+                self.target, self.target_binding,
+                source=self.source, source_binding=self.source_binding,
+                renders_dir=self.session_dir / "renders" if self.session_dir is not None else None,
+                journal=self._journal,
+            )
+            tools = tuple(ToolDef(name, spec.description, spec.input_schema) for name, spec in TOOLS_BY_NAME.items())
+            snapshot = self._snapshot_provider
+        else:
+            executor = NoOpToolExecutor()
+            tools = ()
+            snapshot = None
+        loop = AgentLoop(
+            model, executor,
+            tools=tools,
+            system_prompt=build_system_prompt() if previous is None else "",
+            config=self.agent_config,
+            snapshot_provider=snapshot,
+            task_context_provider=self._task_prompt,
+        )
+        if previous is not None:
+            loop.load_messages(previous.messages)
+            loop.usage = previous.usage
+            loop.last_usage = previous.last_usage
+        else:
+            loop.usage = self._usage
+        loop.set_original_goal(self._task_goal)
+        self._loop = loop
+
+    def _load_reference_attachments(self) -> list[Attachment]:
+        attachments = []
+        for item in self.reference_images:
+            raw_path = item.get("path")
+            if not raw_path:
+                raise CadError("missing_reference_image", "Reference image has no path")
+            try:
+                data = Path(raw_path).read_bytes()
+            except FileNotFoundError:
+                raise CadError("missing_reference_image", f"Reference image file missing: {raw_path}") from None
+            attachments.append(Attachment(
+                data, item.get("media_type") or "image/png", item.get("label") or "", pinned=True,
+            ))
+        return attachments
+
+    def _persist_session(self) -> None:
+        payload = self.status()
+        payload.pop("last_usage")
+        payload["pending_task_prompt"] = self._pending_task_prompt
+        payload["task_goal"] = self._task_goal
+        self._store.persist_session(self._session_id, payload)
+
+    def _reload_conversation(self) -> None:
+        if self._loop is None:
+            return
+        loaded = self._store.reload_conversation(self._session_id)
+        if loaded is not None:
+            messages, usage = loaded
+            if messages:
+                self._loop.load_messages(messages)
+            if usage is not None:
+                self._loop.usage = usage
