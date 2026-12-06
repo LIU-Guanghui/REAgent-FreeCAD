@@ -287,6 +287,7 @@ class ModelResponse:
 
     message: Message
     usage: Usage
+    retries: int = 0
 
 
 class ModelClient(Protocol):

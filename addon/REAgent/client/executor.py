@@ -12,7 +12,7 @@ from typing import Any, Sequence
 from REAgent.agent.contracts import ToolExecutor
 from REAgent.client.bridge import BridgeClient
 from REAgent.client.journal import SessionJournal, sanitize_text
-from REAgent.errors import CadError, ProtocolError
+from REAgent.errors import CadError, ProtocolError, REAgentError
 from REAgent.model.contracts import Attachment, ToolCall, ToolResult
 from REAgent.protocol import MUTATING_CAD_OPS, SessionBinding
 from REAgent.tools import normalize_tool_args
@@ -62,19 +62,27 @@ def summarize_tool_event(
     result: dict[str, Any] | None = None,
     saved_files: Sequence[str] = (),
     error: str | None = None,
+    stage: str | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Build a concise summary and details from tool arguments and the host receipt."""
     res = result or {}
     details: dict[str, Any] = {"workspace": workspace}
-    obj_name = res.get("deleted") or res.get("name") or args.get("name") or args.get("object_name")
+    name, object_name = args.get("name"), args.get("object_name")
+    obj_name = (
+        res.get("deleted") or res.get("name")
+        or (name if isinstance(name, str) else "")
+        or (object_name if isinstance(object_name, str) else "")
+    )
     if obj_name:
         details["object"] = obj_name
-    intent = sanitize_text(args.get("intent", ""), 160)
+    raw_intent = args.get("intent")
+    intent = sanitize_text(raw_intent, 160) if isinstance(raw_intent, str) else ""
     if intent:
         details["intent"] = intent
     if error is not None:
         details["error"] = clean_error = sanitize_text(error, 300)
-        return f"{tool} failed: {clean_error}", details
+        stage_tag = f" [{stage}]" if stage is not None else ""
+        return f"{tool} failed{stage_tag}: {clean_error}", details
 
     if "geometry" in res:
         details["geometry"] = res["geometry"]
@@ -124,6 +132,7 @@ class CadToolExecutor(ToolExecutor):
         self.source = (source, source_binding) if source is not None and source_binding is not None else None
         self.renders_dir = renders_dir
         self.journal = journal
+        self.current_step: int | None = None
 
     def _require_source(self) -> tuple[BridgeClient, SessionBinding]:
         if self.source is None:
@@ -132,7 +141,7 @@ class CadToolExecutor(ToolExecutor):
 
     def _record_tool(
         self,
-        name: str,
+        call: ToolCall,
         args: dict[str, Any],
         *,
         workspace: str,
@@ -141,15 +150,18 @@ class CadToolExecutor(ToolExecutor):
         saved_files: Sequence[str] = (),
         error: str | None = None,
         uncertain: bool = False,
+        stage: str | None = None,
+        error_code: str | None = None,
     ) -> None:
         if self.journal is None:
             return
         summary, details = summarize_tool_event(
-            name, args, workspace=workspace, result=result, saved_files=saved_files, error=error,
+            call.name, args, workspace=workspace, result=result, saved_files=saved_files, error=error, stage=stage,
         )
         status = "uncertain" if uncertain else ("error" if error is not None else "ok")
         self.journal.record(
-            "tool", summary, tool=name, status=status, details=details,
+            "tool", summary, tool=call.name, call_id=call.id, step=self.current_step, status=status,
+            stage=stage, error_code=error_code, details=details,
             duration_ms=int((time.monotonic() - started) * 1000),
         )
 
@@ -177,33 +189,53 @@ class CadToolExecutor(ToolExecutor):
     def execute(self, call: ToolCall) -> ToolResult:
         """Route a tool call and stop the turn only when a write outcome is unknown."""
         started = time.monotonic()
-        args = normalize_tool_args(call.name, call.arguments)
+        try:
+            args = normalize_tool_args(call.name, call.arguments)
+        except REAgentError as exc:
+            if self.journal is not None:
+                clean_error = sanitize_text(f"{exc.code}: {exc}", 300)
+                self.journal.record(
+                    "tool", f"{call.name} failed [validation]: {clean_error}",
+                    call_id=call.id, step=self.current_step, tool=call.name,
+                    status="error", stage="validation", error_code=exc.code,
+                    duration_ms=int((time.monotonic() - started) * 1000), details={"error": clean_error},
+                )
+            raise
+
         workspace = args.pop("workspace", "target")
         attachments: tuple[Attachment, ...] = ()
+        stage = "client"
         try:
             if call.name == "cad_render" and args.get("mode") == "paired":
                 workspace = "paired"
-                result, attachments = render_paired_views(self._require_source(), self.target, view=args.get("view", "isometric"))
+                source = self._require_source()
+                stage = "rpc"
+                result, attachments = render_paired_views(source, self.target, view=args.get("view", "isometric"))
             else:
                 client, binding = self._require_source() if workspace == "source" else self.target
+                stage = "rpc"
                 result = client.call(call.name, args, binding=binding)
                 if call.name == "cad_render":
+                    stage = "client"
                     view = "four_view" if result.get("mode") == "four_view" else args.get("view", "isometric")
                     attachments = (_render_attachment(result, f"{workspace}:{view}"),)
-        except (CadError, ProtocolError) as exc:
+        except REAgentError as exc:
             message = f"{exc.code}: {exc}"
             uncertain = (
                 call.name in MUTATING_CAD_OPS
                 and isinstance(exc, CadError)
                 and (exc.code in ("dispatch_in_progress", "bridge_io_error") or bool((exc.details or {}).get("outcome_uncertain")))
             )
-            self._record_tool(call.name, args, workspace=workspace, started=started, error=message, uncertain=uncertain)
+            self._record_tool(
+                call, args, workspace=workspace, started=started,
+                error=message, uncertain=uncertain, stage=stage, error_code=exc.code,
+            )
             if uncertain:
                 return ToolResult(call_id=call.id, name=call.name, content=message, is_error=True, outcome_uncertain=True)
             raise
 
         self._record_tool(
-            call.name, args, workspace=workspace, started=started,
+            call, args, workspace=workspace, started=started,
             result=result, saved_files=self._save_renders(attachments, paired=result.get("mode") == "paired"),
         )
         return ToolResult(call_id=call.id, name=call.name, content=json.dumps(result, ensure_ascii=False), attachments=attachments)

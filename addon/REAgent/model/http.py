@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import http.client
 import json
 import threading
@@ -132,44 +133,50 @@ def execute_http_request(
     for attempt in range(len(_TRANSPORT_RETRY_DELAYS) + 1):
         event_emitted = False
         try:
-            with active_opener.open(request, timeout=timeout) as resp:
-                if cancel is not None and cancel.is_set():
-                    raise ModelError("cancelled", "Model request cancelled")
-                if "text/event-stream" in resp.headers.get("Content-Type", "").lower():
-                    result = handle_sse(resp, mark_started)
-                else:
-                    raw_body = resp.read()
-                    if cancel is not None and cancel.is_set():
-                        raise ModelError("cancelled", "Model request cancelled after response read")
-                    mark_started()
-                    result = handle_json(raw_body)
-                if cancel is not None and cancel.is_set():
-                    raise ModelError("cancelled", "Model request cancelled before publishing response")
-                return result
-        except urllib.error.HTTPError as exc:
             try:
+                with active_opener.open(request, timeout=timeout) as resp:
+                    if cancel is not None and cancel.is_set():
+                        raise ModelError("cancelled", "Model request cancelled")
+                    if "text/event-stream" in resp.headers.get("Content-Type", "").lower():
+                        result = handle_sse(resp, mark_started)
+                    else:
+                        raw_body = resp.read()
+                        if cancel is not None and cancel.is_set():
+                            raise ModelError("cancelled", "Model request cancelled after response read")
+                        mark_started()
+                        result = handle_json(raw_body)
+                    if cancel is not None and cancel.is_set():
+                        raise ModelError("cancelled", "Model request cancelled before publishing response")
+                    return replace(result, retries=attempt) if attempt > 0 else result
+            except urllib.error.HTTPError as exc:
+                try:
+                    if cancel is not None and cancel.is_set():
+                        raise ModelError("cancelled", "Model request cancelled") from None
+                    err_raw = exc.read()
+                except (OSError, http.client.HTTPException):
+                    err_raw = b""
+                finally:
+                    try:
+                        exc.close()
+                    except OSError:
+                        pass
+                raise classify_http_error(exc.code, err_raw.decode("utf-8", errors="replace")) from None
+            except (OSError, http.client.HTTPException) as exc:
                 if cancel is not None and cancel.is_set():
                     raise ModelError("cancelled", "Model request cancelled") from None
-                err_raw = exc.read()
-            except (OSError, http.client.HTTPException):
-                err_raw = b""
-            finally:
-                try:
-                    exc.close()
-                except OSError:
-                    pass
-            raise classify_http_error(exc.code, err_raw.decode("utf-8", errors="replace")) from None
-        except (OSError, http.client.HTTPException) as exc:
-            if cancel is not None and cancel.is_set():
-                raise ModelError("cancelled", "Model request cancelled") from None
-            if event_emitted:
-                raise ModelError("stream_error", f"Network error during model response stream: {exc}") from None
-            if attempt < len(_TRANSPORT_RETRY_DELAYS):
-                delay = _TRANSPORT_RETRY_DELAYS[attempt]
-                if cancel is not None:
-                    if cancel.wait(delay):
-                        raise ModelError("cancelled", "Model request cancelled") from None
-                else:
-                    time.sleep(delay)
-                continue
-            raise ModelError("transport_error", f"HTTP transport error calling model endpoint: {exc}") from None
+                if event_emitted:
+                    raise ModelError("stream_error", f"Network error during model response stream: {exc}") from None
+                if attempt < len(_TRANSPORT_RETRY_DELAYS):
+                    delay = _TRANSPORT_RETRY_DELAYS[attempt]
+                    if cancel is not None:
+                        if cancel.wait(delay):
+                            raise ModelError("cancelled", "Model request cancelled") from None
+                    else:
+                        time.sleep(delay)
+                    continue
+                raise ModelError("transport_error", f"HTTP transport error calling model endpoint: {exc}") from None
+        except ModelError as exc:
+            details = exc.details or {}
+            if attempt > 0 and "retries" not in details:
+                exc.details = {**details, "retries": attempt}
+            raise

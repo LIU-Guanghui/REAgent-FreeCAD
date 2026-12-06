@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-from REAgent.client.journal import format_journal_summary, load_journal
+from REAgent.client.journal import format_journal_summary, read_journal
 from REAgent.client.session import CadSession
 from REAgent.gui import QtCore, QtGui, QtWidgets
 
@@ -366,8 +366,16 @@ class JournalDialog(QtWidgets.QDialog):
         self.reload()
 
     def reload(self) -> None:
-        data = load_journal(self._log_path)
-        self._summary.setPlainText(format_journal_summary(data) if data is not None else "(No journal recorded yet)")
+        data, error = read_journal(self._log_path)
+        summary = "(No journal recorded yet)"
+        if data is not None:
+            try:
+                summary = format_journal_summary(data)
+            except (TypeError, ValueError) as exc:
+                error = str(exc)
+        if error is not None:
+            summary = f"Failed to load journal ({self._log_path}):\n{error}"
+        self._summary.setPlainText(summary)
 
 
 class StatusDialog(QtWidgets.QDialog):

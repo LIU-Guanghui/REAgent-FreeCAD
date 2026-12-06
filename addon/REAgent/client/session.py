@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import time
 from typing import Any, Callable, Sequence
 import uuid
 
@@ -288,18 +289,52 @@ class CadSession:
         return live
 
     def _handle_event(self, event: AgentEvent, listener: Callable[[AgentEvent], None] | None) -> None:
-        if self._journal is not None:
+        kind, data = event.kind, event.data
+        if kind in ("turn_start", "turn_end") and self._loop is not None and isinstance(self._loop.executor, CadToolExecutor):
+            self._loop.executor.current_step = event.step if kind == "turn_start" else None
+
+        if self._journal is not None and kind in ("assistant_message", "tool_end", "compacted", "warning", "error"):
             step = event.step or None
-            if event.kind == "assistant_message" and (text := event.data["text"].strip()):
-                self._journal.record("assistant", text, step=step)
-            elif event.kind == "compacted":
-                stage = event.data["stage"]
-                self._journal.record("compacted", f"Context compacted ({stage})", step=step, stage=stage)
-            elif event.kind in ("warning", "error"):
-                self._journal.record(event.kind, event.data["message"], step=step)
+            duration_ms = data.get("duration_ms")
+            if kind == "assistant_message":
+                text = data["text"].strip()
+                tool_calls = data.get("tool_calls")
+                if text or tool_calls:
+                    self._journal.record(
+                        "assistant", text or f"Requested {', '.join(tool_calls)}", step=step,
+                        duration_ms=duration_ms, retries=data.get("retries"), tool_calls=tool_calls,
+                    )
+            elif kind == "tool_end" and (stage := data.get("stage")) in ("parse", "skipped"):
+                name, err = data["name"], data["error"]
+                if stage == "parse":
+                    summary, status, error_code = f"{name} failed [parse]: {err}", "error", "invalid_tool_args"
+                else:
+                    summary, status, error_code = f"{name} skipped: {err}", "skipped", None
+                self._journal.record(
+                    "tool", summary, step=step, tool=name, call_id=data["call_id"], status=status,
+                    stage=stage, error_code=error_code,
+                )
+            elif kind == "compacted":
+                stage = data["stage"]
+                self._journal.record(
+                    "compacted", f"Context compacted ({stage})", step=step, stage=stage,
+                    duration_ms=duration_ms,
+                )
+            elif kind == "warning":
+                self._journal.record(
+                    "warning", data["message"], step=step, error_code=data.get("error_code"),
+                    retries=data.get("retries"), duration_ms=duration_ms,
+                )
+            elif kind == "error":
+                msg, code = data["message"], data.get("code")
+                self._journal.record(
+                    "error", f"{code}: {msg}" if code else msg, step=step, status="error",
+                    stage=data.get("kind"), error_code=code,
+                    retries=(data.get("details") or {}).get("retries"), duration_ms=duration_ms,
+                )
         if listener is not None:
-            if event.kind == "tool_end" and event.data.get("has_attachments"):
-                event = AgentEvent(event.kind, event.step, {**event.data, "images": self.list_images()})
+            if kind == "tool_end" and data.get("has_attachments"):
+                event = AgentEvent(kind, event.step, {**data, "images": self.list_images()})
             listener(event)
 
     def _prepare_loop_for_turn(self) -> AgentLoop:
@@ -324,32 +359,53 @@ class CadSession:
         prompt = user_text.strip()
         journal_prompt = prompt
         pending = self._pending_task_prompt
-        attachments: Sequence[Attachment] = ()
         if pending:
             journal_prompt = prompt or self._task_goal
             prompt = f"{pending}\n\n{prompt}" if prompt else pending
-            attachments = self._load_reference_attachments()
-            before_len = len(loop.messages)
-            before_last = loop.messages[-1] if loop.messages else None
         elif not prompt:
             raise ConfigError("empty_prompt", "Enter a prompt when there is no pending task")
 
-        if self._journal is not None and journal_prompt:
-            self._journal.record("user", journal_prompt)
-        result = loop.run(prompt, attachments=attachments, on_event=lambda ev: self._handle_event(ev, on_event), cancel=cancel)
-        if pending and (
-            len(loop.messages) != before_len or (loop.messages and loop.messages[-1] is not before_last)
-        ):
-            self._pending_task_prompt = None
-        if self._journal is not None:
-            self._journal.set_meta(usage=loop.usage.to_dict())
-            summary = f"Run {result.status} in {result.steps} step(s)"
-            if result.error:
-                summary = f"{summary}: {result.error}"
-            self._journal.record("run_finished", summary, status=result.status)
-        self._store.persist_conversation(self._session_id, loop.messages, loop.usage)
-        self._persist_session()
-        return result
+        started = time.monotonic()
+        try:
+            if self._journal is not None and journal_prompt:
+                self._journal.record("user", journal_prompt)
+            attachments: Sequence[Attachment] = ()
+            if pending:
+                attachments = self._load_reference_attachments()
+                before_len = len(loop.messages)
+                before_last = loop.messages[-1] if loop.messages else None
+            result = loop.run(
+                prompt, attachments=attachments, on_event=lambda ev: self._handle_event(ev, on_event), cancel=cancel,
+            )
+            if pending and (
+                len(loop.messages) != before_len or (loop.messages and loop.messages[-1] is not before_last)
+            ):
+                self._pending_task_prompt = None
+            self._store.persist_conversation(self._session_id, loop.messages, loop.usage)
+            self._persist_session()
+        except Exception as exc:
+            if self._journal is not None:
+                self._journal.set_meta(usage=loop.usage.to_dict())
+                self._journal.record(
+                    "run_finished", f"Run error: {exc}", status="error",
+                    error_code=exc.code if isinstance(exc, REAgentError) else type(exc).__name__,
+                    duration_ms=int((time.monotonic() - started) * 1000),
+                )
+            raise
+        else:
+            if self._journal is not None:
+                self._journal.set_meta(usage=loop.usage.to_dict())
+                summary = f"Run {result.status} in {result.steps} step(s)"
+                if result.error:
+                    summary = f"{summary}: {result.error}"
+                self._journal.record(
+                    "run_finished", summary, status=result.status, steps=result.steps,
+                    duration_ms=int((time.monotonic() - started) * 1000),
+                )
+            return result
+        finally:
+            if isinstance(loop.executor, CadToolExecutor):
+                loop.executor.current_step = None
 
     def compact(self, *, on_event: Callable[[AgentEvent], None] | None = None, cancel: Any = None) -> bool:
         """Compact older history and persist the updated conversation."""

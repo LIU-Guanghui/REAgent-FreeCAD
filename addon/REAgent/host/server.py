@@ -68,6 +68,7 @@ class BridgeServer:
         self._app = app
         self._gui = gui
         self._on_stop = on_stop
+        self._state_lock = threading.Lock()
         self._session: SessionState | None = None
         self._opened_docs: list[Any] = []
         self._listener: socket.socket | None = None
@@ -97,7 +98,8 @@ class BridgeServer:
     def stop(self) -> None:
         """Stop accepting connections and release the active binding."""
         self._stopping = True
-        self._session = None
+        with self._state_lock:
+            self._session = None
         self._opened_docs.clear()
         listener, self._listener = self._listener, None
         if listener is not None:
@@ -141,18 +143,38 @@ class BridgeServer:
     def _handle_bytes(self, raw_bytes: bytes, deferred: list[tuple[bool, tuple[Any, ...]]]) -> BridgeResponse:
         req_id: str | None = None
         try:
-            data = json.loads(raw_bytes.decode("utf-8"))
+            try:
+                data = json.loads(raw_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                return BridgeResponse(
+                    ok=False, payload={"code": "invalid_json", "message": str(exc), "kind": "protocol"},
+                )
             req = BridgeRequest.from_dict(data)
             req_id = req.request_id
+            if req.op == "ping":
+                return BridgeResponse(ok=True, payload=self._ping_payload(), request_id=req_id)
             timeout = LONG_OP_TIMEOUT if req.op in LONG_BRIDGE_OPS else 30.0
             result = self.dispatcher.call(lambda: self._dispatch(req, deferred), timeout=timeout)
             return BridgeResponse(ok=True, payload=result, request_id=req_id)
         except REAgentError as exc:
             return BridgeResponse(ok=False, payload=exc.to_dict(), request_id=req_id)
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            return BridgeResponse(ok=False, payload={"code": "invalid_json", "message": str(exc), "kind": "protocol"}, request_id=req_id)
         except Exception as exc:
             return BridgeResponse(ok=False, payload={"code": "internal_error", "message": str(exc), "kind": "cad"}, request_id=req_id)
+
+    def _ping_payload(self) -> dict[str, Any]:
+        with self._state_lock:
+            binding = self._session.binding.to_dict() if self._session is not None else None
+        return {
+            "role": self.role,
+            "instance_id": self.instance_id,
+            "process_id": os.getpid(),
+            "cli_managed": os.environ.get("REAGENT_CLI_MANAGED") == "1",
+            "addon_path": os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "user_cfg_source": os.environ.get("REAGENT_USER_CFG_SOURCE") or None,
+            "host": HOST,
+            "port": self.port,
+            "binding": binding,
+        }
 
     def _require_session(self, params: dict[str, Any]) -> SessionState:
         session = self._session
@@ -178,20 +200,8 @@ class BridgeServer:
         allowed = SOURCE_ALLOWED_OPS if self.role == "source" else TARGET_ALLOWED_OPS
         if op not in allowed:
             raise ProtocolError("role_forbidden", f"Operation '{op}' is forbidden on '{self.role}' role", details={"role": self.role, "op": op})
-        if self._stopping and op != "ping":
+        if self._stopping:
             raise CadError("bridge_stopping", "Host bridge is stopped or stopping")
-        if op == "ping":
-            return {
-                "role": self.role,
-                "instance_id": self.instance_id,
-                "process_id": os.getpid(),
-                "cli_managed": os.environ.get("REAGENT_CLI_MANAGED") == "1",
-                "addon_path": os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                "user_cfg_source": os.environ.get("REAGENT_USER_CFG_SOURCE") or None,
-                "host": HOST,
-                "port": self.port,
-                "binding": self._session.binding.to_dict() if self._session is not None else None,
-            }
         if op == "host_stop":
             if params.get("instance_id") != self.instance_id:
                 raise CadError("instance_changed", "host_stop instance_id does not match this host", details={"current_instance_id": self.instance_id})
@@ -202,21 +212,25 @@ class BridgeServer:
             if quit_app and os.environ.get("REAGENT_CLI_MANAGED") != "1":
                 raise CadError("unmanaged_quit_refused", "Cannot quit a FreeCAD window that was not launched by REAgent CLI")
             self._stopping = True
-            self._session = None
+            with self._state_lock:
+                self._session = None
             opened_docs = tuple(self._opened_docs) if quit_app and cleanup else ()
             deferred.append((quit_app, opened_docs))
             return {"stopping": True, "role": self.role, "instance_id": self.instance_id}
         if op == "session_open":
-            self._session, result = open_session(
+            session, result = open_session(
                 self.role, self.instance_id, self._app, params, active_session=self._session, gui=self._gui,
             )
-            self._opened_docs.append(self._session.document)
+            with self._state_lock:
+                self._session = session
+            self._opened_docs.append(session.document)
             return result
 
         session = self._require_session(params)
         binding = session.binding
         if op == "session_close":
-            self._session = None
+            with self._state_lock:
+                self._session = None
             return {"closed": True, "document": binding.document, "session_id": binding.session_id}
         if self._app.listDocuments().get(binding.document) is not session.document:
             raise CadError("document_closed", f"Bound document {binding.document!r} is no longer open")

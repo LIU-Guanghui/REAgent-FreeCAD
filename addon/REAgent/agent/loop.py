@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from typing import Callable, Sequence
 
 from REAgent.errors import ModelError, REAgentError
@@ -19,6 +20,10 @@ from REAgent.model.contracts import (
     ToolResult,
     Usage,
 )
+
+
+def _elapsed_ms(started: float) -> int:
+    return max(0, int((time.monotonic() - started) * 1000))
 
 
 def _batch_stop(recent_errors: Sequence[tuple[str, str]], cancel: threading.Event | None) -> str | None:
@@ -90,6 +95,7 @@ class AgentLoop:
     ) -> bool:
         """Compact conversation history via Stage 1 image eviction or Stage 2 summary reset."""
 
+        started = time.monotonic()
         overflow = reason == "context_overflow"
         if reason != "manual" and (not overflow or not has_compactable_history(self._messages)):
             evicted_msgs, _ = evict_old_images(self._messages, drop_all=overflow)
@@ -97,7 +103,7 @@ class AgentLoop:
                 self._messages = evicted_msgs
                 self.last_usage = None
                 stage = "drop_overflow_images" if overflow else "evict_images"
-                self._emit(on_event, "compacted", step, {"stage": stage})
+                self._emit(on_event, "compacted", step, {"stage": stage, "duration_ms": _elapsed_ms(started)})
                 return True
 
         if reason == "high_water" and not has_compactable_history(self._messages):
@@ -120,7 +126,7 @@ class AgentLoop:
         self.usage = self.usage.add(summary_usage)
         self.last_usage = None
         stage = "summary_drop_pending_images" if overflow else "summary_reset"
-        self._emit(on_event, "compacted", step, {"stage": stage})
+        self._emit(on_event, "compacted", step, {"stage": stage, "duration_ms": _elapsed_ms(started)})
         return True
 
     def _complete_step(
@@ -129,33 +135,48 @@ class AgentLoop:
         step: int,
         on_event: Callable[[AgentEvent], None] | None,
         cancel: threading.Event | None,
-    ) -> ModelResponse:
+    ) -> tuple[ModelResponse, int]:
         def handle_text(chunk: str) -> None:
             if chunk:
                 self._emit(on_event, "text_delta", step, {"text": chunk})
 
+        started = time.monotonic()
         try:
-            return self._model.complete(self._messages, self._tools, on_text=handle_text, cancel=cancel)
+            resp = self._model.complete(self._messages, self._tools, on_text=handle_text, cancel=cancel)
         except ModelError as exc:
             if exc.code != "context_overflow":
                 raise
+            warning_data = {"message": str(exc), "error_code": exc.code, "duration_ms": _elapsed_ms(started)}
+            if retries := (exc.details or {}).get("retries"):
+                warning_data["retries"] = retries
+            self._emit(on_event, "warning", step, warning_data)
             self.compact(reason="context_overflow", on_event=on_event, cancel=cancel, step=step)
-            return self._model.complete(self._messages, self._tools, on_text=handle_text, cancel=cancel)
+            started = time.monotonic()
+            resp = self._model.complete(self._messages, self._tools, on_text=handle_text, cancel=cancel)
+        return resp, _elapsed_ms(started)
 
-    def _append_tool_result(self, result: ToolResult, *, step: int, on_event: Callable[[AgentEvent], None] | None) -> None:
+    def _append_tool_result(
+        self,
+        result: ToolResult,
+        *,
+        step: int,
+        on_event: Callable[[AgentEvent], None] | None,
+        stage: str | None = None,
+        error: str | None = None,
+    ) -> None:
         self._messages.append(Message(role="tool", tool_result=result))
-        self._emit(
-            on_event,
-            "tool_end",
-            step,
-            {
-                "call_id": result.call_id,
-                "name": result.name,
-                "is_error": result.is_error,
-                "outcome_uncertain": result.outcome_uncertain,
-                "has_attachments": bool(result.attachments),
-            },
-        )
+        tool_data = {
+            "call_id": result.call_id,
+            "name": result.name,
+            "is_error": result.is_error,
+            "outcome_uncertain": result.outcome_uncertain,
+            "has_attachments": bool(result.attachments),
+        }
+        if stage is not None:
+            tool_data["stage"] = stage
+        if error is not None:
+            tool_data["error"] = error
+        self._emit(on_event, "tool_end", step, tool_data)
 
     def _fill_skipped_calls(
         self,
@@ -167,7 +188,7 @@ class AgentLoop:
     ) -> None:
         for call in remaining:
             skipped = ToolResult(call_id=call.id, name=call.name, content=reason_text, is_error=True)
-            self._append_tool_result(skipped, step=step, on_event=on_event)
+            self._append_tool_result(skipped, step=step, on_event=on_event, stage="skipped", error=reason_text)
 
     def run(
         self,
@@ -193,36 +214,47 @@ class AgentLoop:
                 return AgentResult(status="cancelled", final_text=last_text, usage=self.usage, steps=step - 1)
 
             if self.last_usage is not None and self.last_usage.total_input_tokens >= self.config.context_window * 0.8:
+                started = time.monotonic()
                 try:
                     self.compact(reason="high_water", on_event=on_event, cancel=cancel, step=step)
                 except ModelError as exc:
+                    duration_ms = _elapsed_ms(started)
                     self._retract_first_input(appended_msg, step)
                     status = "cancelled" if exc.code == "cancelled" else "error"
-                    self._emit(on_event, "error", step, exc.to_dict())
+                    self._emit(on_event, "error", step, {**exc.to_dict(), "duration_ms": duration_ms})
                     return AgentResult(status=status, final_text=last_text, usage=self.usage, steps=step - 1, error=str(exc))
 
             self._emit(on_event, "turn_start", step, {})
+            started = time.monotonic()
             try:
-                resp = self._complete_step(step=step, on_event=on_event, cancel=cancel)
+                resp, model_duration_ms = self._complete_step(step=step, on_event=on_event, cancel=cancel)
             except ModelError as exc:
+                duration_ms = _elapsed_ms(started)
                 self._retract_first_input(appended_msg, step)
                 status = "cancelled" if exc.code == "cancelled" else "error"
-                self._emit(on_event, "error", step, exc.to_dict())
+                self._emit(on_event, "error", step, {**exc.to_dict(), "duration_ms": duration_ms})
                 self._emit(on_event, "turn_end", step, {"status": status})
                 return AgentResult(status=status, final_text=last_text, usage=self.usage, steps=step, error=str(exc))
 
             self.last_usage = resp.usage
             self.usage = self.usage.add(resp.usage)
-            last_text = resp.message.text
-            self._messages.append(resp.message)
-            self._emit(
-                on_event,
-                "assistant_message",
-                step,
-                {"text": last_text, "usage": resp.usage.to_dict()},
+            message = resp.message
+            last_text = message.text
+            self._messages.append(message)
+            calls = message.tool_calls
+            assistant_data = {"text": last_text, "usage": resp.usage.to_dict(), "duration_ms": model_duration_ms}
+            thinking = "\n\n".join(
+                block["thinking"] for block in (message.provider_data or {}).get("blocks", ())
+                if block["type"] == "thinking" and block["thinking"]
             )
+            if thinking:
+                assistant_data["thinking"] = thinking
+            if resp.retries > 0:
+                assistant_data["retries"] = resp.retries
+            if calls:
+                assistant_data["tool_calls"] = [call.name for call in calls]
+            self._emit(on_event, "assistant_message", step, assistant_data)
 
-            calls = resp.message.tool_calls
             if not calls:
                 self._emit(on_event, "turn_end", step, {"status": "completed"})
                 return AgentResult(status="completed", final_text=last_text, usage=self.usage, steps=step)
@@ -238,7 +270,7 @@ class AgentLoop:
                     self._emit(on_event, "turn_end", step, {"status": "cancelled"})
                     return AgentResult(status="cancelled", final_text=last_text, usage=self.usage, steps=step)
 
-                tool_data: dict[str, str] = {"name": call.name}
+                tool_data: dict[str, str] = {"name": call.name, "call_id": call.id}
                 target = call.arguments.get("name") or call.arguments.get("object_name")
                 if isinstance(target, str) and target:
                     tool_data["object"] = target
@@ -253,8 +285,10 @@ class AgentLoop:
                         if details := exc.details:
                             err_text = f"{err_text}\ndetails: {json.dumps(details, ensure_ascii=False)}"
                         result = ToolResult(call_id=call.id, name=call.name, content=err_text, is_error=True)
-
-                self._append_tool_result(result, step=step, on_event=on_event)
+                self._append_tool_result(
+                    result, step=step, on_event=on_event,
+                    stage="parse" if call.parse_error else None, error=call.parse_error or None,
+                )
 
                 if result.outcome_uncertain:
                     self._fill_skipped_calls(

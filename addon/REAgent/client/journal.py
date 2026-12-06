@@ -65,15 +65,26 @@ class SessionJournal:
             return False
 
 
-def load_journal(path: Path | str | None) -> dict[str, Any] | None:
-    """Read a journal object with an events list, if present and valid."""
+def read_journal(path: Path | str | None) -> tuple[dict[str, Any] | None, str | None]:
+    """Read the journal and distinguish a missing file from a read or format error."""
     if path is None:
-        return None
+        return None, None
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    return data if isinstance(data, dict) and isinstance(data.get("events"), list) else None
+    except FileNotFoundError:
+        return None, None
+    except OSError as exc:
+        return None, f"Could not read journal: {exc}"
+    except ValueError as exc:
+        return None, f"Journal file is invalid: {exc}"
+    if not isinstance(data, dict) or not isinstance(data.get("events"), list):
+        return None, "Journal file is invalid: missing events list"
+    return data, None
+
+
+def load_journal(path: Path | str | None) -> dict[str, Any] | None:
+    """Read a journal object with an events list, if present and valid."""
+    return read_journal(path)[0]
 
 
 def format_journal_summary(data: dict[str, Any]) -> str:
@@ -104,8 +115,10 @@ def format_journal_summary(data: dict[str, Any]) -> str:
         step = event.get("step")
         step_tag = f" [step {step}]" if isinstance(step, int) and step > 0 else ""
         status = event.get("status")
-        status_tag = f" ({status.upper()})" if status in ("error", "uncertain") else ""
+        status_tag = f" ({status.upper()})" if status in ("error", "uncertain", "skipped") else ""
         duration = event.get("duration_ms")
         duration_tag = f" ({duration} ms)" if isinstance(duration, int) else ""
-        lines.append(f"[{ts}]{step_tag} {summary}{status_tag}{duration_tag}")
+        retries = event.get("retries")
+        retries_tag = f" [retries={retries}]" if type(retries) is int and retries > 0 else ""
+        lines.append(f"[{ts}]{step_tag} {summary}{status_tag}{duration_tag}{retries_tag}")
     return "\n".join(lines)
