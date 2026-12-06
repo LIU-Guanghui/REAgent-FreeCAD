@@ -31,19 +31,20 @@ def _read_page(name: str) -> str:
         raise ConfigError("missing_knowledge", f"Missing knowledge page: {path}") from None
 
 
-def build_system_prompt() -> str:
-    """Assemble the workflow-invariant system prompt for chat and modeling."""
+def build_system_prompt(*, include_references: bool = False) -> str:
+    """Assemble core guidance and optionally include common modeling references."""
     sections = [
         _read_page("SKILL.md"),
         (
             "## General CAD Session\n"
             "- Answer questions and clarify design intent freely before a reconstruction task starts.\n"
-            "- When a reconstruction task starts, follow the task guide delivered in that turn "
-            "and inspect/render before editing Target geometry."
+            "- When a reconstruction task starts, you will receive the task guide and common modeling "
+            "references. Follow the guide and inspect/render before editing Target geometry."
         ),
     ]
-    for name in _COMMON_REFS:
-        sections.append(f"## Reference: {name}\n\n{_read_page(f'references/{name}')}")
+    if include_references:
+        for name in _COMMON_REFS:
+            sections.append(f"## Reference: {name}\n\n{_read_page(f'references/{name}')}")
     return "\n\n".join(sections)
 
 

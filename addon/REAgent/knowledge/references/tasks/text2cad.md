@@ -2,12 +2,12 @@ Read when: Modeling directly from natural-language specifications (`text2cad`).
 
 ## Task Strategy (`text2cad`)
 
-1. **Decompose requirements**: extract every stated shape, exact dimension, quantity, hole/pattern count, relative position, and constraint from the user request before creating objects.
-2. **Clean parametric defaults**: for minor geometric details explicitly delegated by the user, choose simple, well-proportioned native parameters; for ambiguities that materially alter form or function (e.g. conflicting dimensions or unspecified critical wall/bore sizes), ask the user concisely.
-3. **Structured single-Body construction**: name and organize the feature tree cleanly so later parameter edits in FreeCAD GUI propagate predictably.
+1. Before modeling, extract every explicit constraint on geometry, dimensions, quantities, and relative positions from the user's request.
+2. Choose simple native parameters for minor choices the user explicitly delegates. Ask the user to resolve missing or conflicting requirements that affect form or function before modeling.
+3. Use one `Body` with clearly named and organized features so edits to driving parameters propagate predictably.
 
 ## Verification & Delivery Rules (`text2cad`)
 
-- **Requirement-by-requirement check**: call `cad_inspect()` and `cad_inspect(object_name=...)` to verify final `Body` `bbox.size_mm`, feature counts (e.g. pattern `Occurrences`, hole `Diameter`/`Depth`), and `State` validity (zero `Invalid`/`Error` objects).
-- **Visual sanity check.** Use `cad_render(mode="four_view")` to verify the intended geometry and check for floating solids or inverted pockets. Add a targeted `single` view only for an obscured region, using `back`, `bottom`, or an octant view `iso_x{p|m}_y{p|m}_z{p|m}` that shows the region.
-- **Final report**: map each stated requirement to actual measured Target features/`bbox.size_mm`, and list any delegated defaults or items pending user confirmation.
+- Verify each requirement against the finished `Body`. Measure its resulting geometry and overall `bbox.size_mm` with `cad_inspect`. Inspect the full feature tree to confirm zero `Invalid` or `Error` entries in its `State` values.
+- Use `cad_render(mode="four_view")` to check actual visible geometry. Add directed `single` views using `back`, `bottom`, or `iso_x{p|m}_y{p|m}_z{p|m}` to reveal obscured regions. Look for unintended solids, incorrect orientations, or features whose intended effects are absent.
+- Report measured results requirement by requirement, with any defaults chosen for delegated details and items awaiting confirmation.

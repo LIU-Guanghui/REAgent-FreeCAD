@@ -17,5 +17,6 @@ Read when: Reasoning about B-Rep boundaries, `Tip` vs history, TNP avoidance, or
 - **Handles are transient**: `FaceN`, `EdgeN`, and `VertexN` index current tessellation/B-Rep order after the latest recompute, not permanent semantic IDs.
 - **Datum-first modeling**: prefer mounting sketches to Origin planes (`"XY_Plane"`, `"XZ_Plane"`, `"YZ_Plane"`) or `Part::DatumPlane` offsets instead of generated solid faces when modeling deep multi-step trees; put `Fillet` / `Chamfer` / `Draft` near the end of the Body.
 - **Refresh `rev` & reject drift**: pass latest `cad_inspect` `rev` whenever referencing `FaceN`/`EdgeN`/`VertexN`; never guess an adjacent handle if one fails.
+  Identify or verify edges and faces by geometric features (axis, radius, position), and recheck affected downstream topology and feature states after in-place parameter edits.
 - **Explicit edge sets**: specify only intended edges when creating dress-ups; tangent propagation or matching face areas do not imply all edges share the same parameter.
 - **Undo isolation**: `cad_history` (`undo`/`redo`) only acts when the document's top stack entry carries the current REAgent session prefix, keeping manual GUI edits safe.

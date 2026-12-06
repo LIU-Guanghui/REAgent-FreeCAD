@@ -19,7 +19,7 @@ from REAgent.client.journal import SessionJournal
 from REAgent.client.prompts import WORKFLOWS, build_system_prompt, build_task_prompt
 from REAgent.client.store import CliStateStore
 from REAgent.errors import CadError, ConfigError, ModelError, ProtocolError, REAgentError
-from REAgent.model.contracts import Attachment, ModelClient, ToolDef, Usage
+from REAgent.model.contracts import Attachment, Message, ModelClient, ToolDef, Usage
 from REAgent.protocol import DEFAULT_MODEL_EXT, SessionBinding
 from REAgent.tools import TOOLS_BY_NAME
 
@@ -550,11 +550,27 @@ class CadSession:
             snapshot["source"] = self.call("cad_inspect", workspace="source")
         return json.dumps(snapshot, ensure_ascii=False)
 
+    @staticmethod
+    def _sync_system_prompt(loop: AgentLoop, system_prompt: str) -> None:
+        messages = loop.messages
+        if (
+            messages
+            and messages[0].role == "system"
+            and messages[0].text == system_prompt
+            and all(message.role != "system" for message in messages[1:])
+        ):
+            return
+        loop.load_messages([
+            Message(role="system", text=system_prompt),
+            *(message for message in messages if message.role != "system"),
+        ])
+
     def _init_loop(self) -> None:
         previous = self._loop
         model = self.model if previous is None or self.model is not None else previous._model
         if model is None:
             return
+        system_prompt = build_system_prompt(include_references=self.workflow is not None)
         if self.target_binding is not None:
             executor = CadToolExecutor(
                 self.target, self.target_binding,
@@ -571,13 +587,14 @@ class CadSession:
         loop = AgentLoop(
             model, executor,
             tools=tools,
-            system_prompt=build_system_prompt() if previous is None else "",
+            system_prompt=system_prompt if previous is None else "",
             config=self.agent_config,
             snapshot_provider=snapshot,
             task_context_provider=self._task_prompt,
         )
         if previous is not None:
             loop.load_messages(previous.messages)
+            self._sync_system_prompt(loop, system_prompt)
             loop.usage = previous.usage
             loop.last_usage = previous.last_usage
         else:
@@ -615,5 +632,6 @@ class CadSession:
             messages, usage = loaded
             if messages:
                 self._loop.load_messages(messages)
+                self._sync_system_prompt(self._loop, build_system_prompt(include_references=self.workflow is not None))
             if usage is not None:
                 self._loop.usage = usage

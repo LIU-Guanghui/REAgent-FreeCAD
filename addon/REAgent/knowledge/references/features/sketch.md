@@ -42,4 +42,6 @@ Point references format: `{"geometry_id": "<id>", "position": "start" | "end" | 
 - `PointOnObject`: `point`, `geometry_id`
 - `Symmetric`: `first_point`, `second_point`, and (`symmetry_point` OR `symmetry_geometry`)
 
-Aim for `fully_constrained: true` before extruding/revolving profiles. To update existing driving constraints in place, read constraint indices via `cad_inspect(object_name=...)` and call `cad_sketch(name=..., update_constraints=[{"index": i, "value": v}])`.
+Aim for `fully_constrained: true` before extruding/revolving profiles.
+
+- If `solve_status != 0` or the profile looks wrong, check contour closure, `construction` flags, over- or underconstraint, and the support plane. For in-place edits, read constraint indices with `cad_inspect(object_name=...)` and use `cad_sketch(name=..., update_constraints=[{"index": i, "value": v}])` only for `active`, `driving` dimensional constraints without `expression_driven`. Omit `support`, `geometry`, `constraints`, `external_geometry`, and `parent` from that call.
