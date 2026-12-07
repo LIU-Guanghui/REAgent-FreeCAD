@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import base64
+from collections import Counter
 import json
+import math
 from pathlib import Path
 import re
 import time
@@ -12,12 +14,21 @@ from typing import Any, Sequence
 from REAgent.agent.contracts import ToolExecutor
 from REAgent.client.bridge import BridgeClient
 from REAgent.client.journal import SessionJournal, sanitize_text
-from REAgent.errors import CadError, ProtocolError, REAgentError
+from REAgent.errors import CadError, ModelError, ProtocolError, REAgentError
 from REAgent.model.contracts import Attachment, ToolCall, ToolResult
 from REAgent.protocol import MUTATING_CAD_OPS, SessionBinding
 from REAgent.tools import normalize_tool_args
 
 _RENDER_SEQ_RE = re.compile(r"^(?:capture_)?(\d+)_")
+
+
+class SourceRenderUnavailable(CadError):
+    """The Source bridge or its bound document is unavailable for rendering."""
+
+
+def check_verify_cancelled(cancel: Any) -> None:
+    if cancel is not None and cancel.is_set():
+        raise ModelError("cancelled", "Verification cancelled")
 
 
 def _render_attachment(result: dict[str, Any], label: str) -> Attachment:
@@ -31,24 +42,82 @@ def _render_attachment(result: dict[str, Any], label: str) -> Attachment:
     return Attachment(data=data, label=label)
 
 
+def render_workspace_view(
+    workspace: tuple[BridgeClient, SessionBinding],
+    *,
+    view: str,
+    frame_box: dict[str, Any] | None = None,
+    cancel: Any = None,
+) -> tuple[dict[str, Any], Attachment]:
+    """Render a bound view and separate the PNG attachment from its receipt."""
+    check_verify_cancelled(cancel)
+    client, binding = workspace
+    params: dict[str, Any] = {"mode": view} if view in ("four_view", "hlr") else {"mode": "single", "view": view}
+    op = "cad_render"
+    if frame_box is not None:
+        op = "session_render"
+        params["frame_box"] = frame_box
+    try:
+        result = client.call(op, params, binding=binding)
+    except CadError as exc:
+        if binding.role == "source" and exc.code in ("bridge_connect_error", "bridge_io_error", "document_closed"):
+            raise SourceRenderUnavailable(exc.code, str(exc), details=exc.details) from exc
+        raise
+    return result, _render_attachment(result, f"{binding.role}:{view}")
+
+
+def _bbox_bounds(bbox: dict[str, Any] | None) -> tuple[Sequence[float], Sequence[float]] | None:
+    if not isinstance(bbox, dict):
+        return None
+    lower, upper = bbox.get("min"), bbox.get("max")
+    if not all(
+        isinstance(point, (list, tuple)) and len(point) == 3
+        and all(type(axis) in (int, float) and math.isfinite(axis) for axis in point)
+        for point in (lower, upper)
+    ) or any(lo > hi for lo, hi in zip(lower, upper)):
+        return None
+    return lower, upper
+
+
 def render_paired_views(
     source: tuple[BridgeClient, SessionBinding],
     target: tuple[BridgeClient, SessionBinding],
     *,
     view: str = "isometric",
+    source_bbox: dict[str, Any] | None = None,
+    target_bbox: dict[str, Any] | None = None,
+    cancel: Any = None,
 ) -> tuple[dict[str, Any], tuple[Attachment, ...]]:
-    """Render Source and Target at independent fit scales and full resolution."""
-    params = {"mode": "four_view"} if view == "four_view" else {"mode": "single", "view": view}
-    src_client, src_binding = source
-    tgt_client, tgt_binding = target
-    src_res = src_client.call("cad_render", params, binding=src_binding)
-    src_image = _render_attachment(src_res, f"source:{view}")
-    tgt_res = tgt_client.call("cad_render", params, binding=tgt_binding)
-    tgt_image = _render_attachment(tgt_res, f"target:{view}")
+    """Use a shared world frame whenever both workspaces provide 3D bounds."""
+    frame_box = None
+    scale_reason = None
+    source_bounds = _bbox_bounds(source_bbox)
+    if source_bounds is None:
+        scale_reason = "source_no_3d_bbox"
+    else:
+        if target_bbox is None:
+            check_verify_cancelled(cancel)
+            tgt_client, tgt_binding = target
+            target_bbox = tgt_client.call("cad_inspect", {}, binding=tgt_binding).get("primary_bbox")
+        target_bounds = _bbox_bounds(target_bbox)
+        if target_bounds is None:
+            scale_reason = "target_empty" if target_bbox is None else "target_no_3d_bbox"
+        else:
+            lower = [min(src, tgt) for src, tgt in zip(source_bounds[0], target_bounds[0])]
+            upper = [max(src, tgt) for src, tgt in zip(source_bounds[1], target_bounds[1])]
+            if lower == upper:
+                scale_reason = "frame_box_zero_span"
+            else:
+                frame_box = {"min": lower, "max": upper}
+
+    src_res, src_image = render_workspace_view(source, view=view, frame_box=frame_box, cancel=cancel)
+    tgt_res, tgt_image = render_workspace_view(target, view=view, frame_box=frame_box, cancel=cancel)
     return {
         "mode": "paired",
         "view": view,
-        "independent_fit_scale": True,
+        "scale_mode": "shared_frame_box" if frame_box is not None else "independent_fit",
+        "scale_reason": scale_reason,
+        "frame_box": frame_box,
         "source": src_res,
         "target": tgt_res,
     }, (src_image, tgt_image)
@@ -102,6 +171,12 @@ def summarize_tool_event(
     if "fully_constrained" in res:
         details["fully_constrained"] = res["fully_constrained"]
         parts.append(f"fully_constrained={res['fully_constrained']}")
+    if "status" in res:
+        details["status"] = res["status"]
+        parts.append(f"status={res['status']}")
+    if "checks" in res:
+        details["check_counts"] = counts = dict(Counter(check["status"] for check in res["checks"]))
+        parts.extend(f"{status}={count}" for status, count in counts.items())
     if "bbox" in res:
         details["bbox_mm"] = size = [round(axis, 3) for axis in res["bbox"]["size_mm"]]
         parts.append(f"bbox={size} mm")
@@ -125,11 +200,17 @@ class CadToolExecutor(ToolExecutor):
         *,
         source: BridgeClient | None = None,
         source_binding: SessionBinding | None = None,
+        source_bbox: dict[str, Any] | None = None,
+        workflow: str | None = None,
+        source_path: str | None = None,
         renders_dir: Path | None = None,
         journal: SessionJournal | None = None,
     ) -> None:
         self.target = target, target_binding
         self.source = (source, source_binding) if source is not None and source_binding is not None else None
+        self.source_bbox = source_bbox
+        self.workflow = workflow
+        self.source_path = source_path
         self.renders_dir = renders_dir
         self.journal = journal
         self.current_step: int | None = None
@@ -210,14 +291,18 @@ class CadToolExecutor(ToolExecutor):
                 workspace = "paired"
                 source = self._require_source()
                 stage = "rpc"
-                result, attachments = render_paired_views(source, self.target, view=args.get("view", "isometric"))
+                result, attachments = render_paired_views(
+                    source, self.target, view=args.get("view", "isometric"), source_bbox=self.source_bbox,
+                )
             else:
                 client, binding = self._require_source() if workspace == "source" else self.target
                 stage = "rpc"
-                result = client.call(call.name, args, binding=binding)
+                params = {"workflow": self.workflow, "source_path": self.source_path} if call.name == "cad_verify" else args
+                result = client.call(call.name, params, binding=binding)
                 if call.name == "cad_render":
                     stage = "client"
-                    view = "four_view" if result.get("mode") == "four_view" else args.get("view", "isometric")
+                    mode = result.get("mode")
+                    view = mode if mode in ("four_view", "hlr") else args.get("view", "isometric")
                     attachments = (_render_attachment(result, f"{workspace}:{view}"),)
         except REAgentError as exc:
             message = f"{exc.code}: {exc}"

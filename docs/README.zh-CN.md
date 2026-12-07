@@ -49,7 +49,7 @@ Copy-Item -LiteralPath '.\addon\REAgent' -Destination 'C:\Program Files\FreeCAD 
 
 ## CLI 调用示例
 
-**REAgent** 提供 10 条命令行子命令（`python -m REAgent`）：`launch`、`stop`、`status`、`open`、`task`、`run`、`compare`、`save`、`close`、`call`。
+**REAgent** 提供 10 条命令行子命令（`python -m REAgent`）：`launch`、`stop`、`status`、`open`、`task`、`run`、`verify`、`save`、`close`、`call`。
 
 先按上文在 `~/.reagent/models.json` 保存模型配置，再运行下列 Python 脚本（按实际位置调整 `freecad_dir`）。示例拉起隔离的 Target FreeCAD 实例、开启会话、用 `text2cad` 建立 10 mm 实心立方体、保存 `.FCStd`，随后释放绑定并退出 CLI 托管实例：
 
@@ -81,6 +81,7 @@ try:
         "--prompt", "Create a solid 10 mm x 10 mm x 10 mm box at the origin.",
         "--run",
     )
+    print(run_cli("verify")["status"])
     saved = run_cli("save")
     print(saved["path"])
 finally:

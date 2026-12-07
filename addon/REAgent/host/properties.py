@@ -203,10 +203,10 @@ def apply_properties(doc: Any, obj: Any, properties: dict[str, Any]) -> None:
 
 
 def object_bbox(obj: Any) -> dict[str, Any] | None:
-    """Return millimeter BoundBox summary for Shape or Mesh objects."""
+    """Return the millimeter bounding box for a Shape or Mesh object."""
     shape = getattr(obj, "Shape", None)
     if shape is not None and not shape.isNull():
-        return _bbox_summary(shape.BoundBox)
+        return shape_tight_bbox(shape)
     mesh = getattr(obj, "Mesh", None)
     if mesh is not None and (facets := mesh.CountFacets) > 0:
         summary = _bbox_summary(mesh.BoundBox)
@@ -224,6 +224,55 @@ def _bbox_summary(bb: Any) -> dict[str, Any]:
         "size_mm": [round(hi - lo, 4) for lo, hi in zip(mins, maxs)],
         "unit": "mm",
     }
+
+
+def shape_tight_bbox(shape: Any) -> dict[str, Any]:
+    """Measure the shape without relying on cached triangulation."""
+    return _bbox_summary(shape.optimalBoundingBox(False, False))
+
+
+def _has_solid(obj: Any) -> bool:
+    shape = getattr(obj, "Shape", None)
+    return shape is not None and not shape.isNull() and len(shape.Solids) > 0 and shape.Volume > 0
+
+
+def select_primary_shape(doc: Any) -> tuple[Any | None, dict[str, Any]]:
+    """Collect final solids in document coordinates, excluding Body history."""
+    objects = doc.Objects
+    bodies = [obj for obj in objects if obj.TypeId == "PartDesign::Body"]
+    body_member_names = set()
+    for body in bodies:
+        body_member_names.update(member.Name for member in body.Group)
+        if (origin := body.Origin) is not None:
+            body_member_names.add(origin.Name)
+            body_member_names.update(feature.Name for feature in getattr(origin, "OriginFeatures", ()))
+
+    nonempty_bodies = [body for body in bodies if _has_solid(body)]
+    excluded_names = body_member_names | {body.Name for body in bodies}
+    non_body_solids = [obj for obj in objects if obj.Name not in excluded_names and _has_solid(obj)]
+    warnings = []
+    if len(bodies) > 1:
+        warnings.append("multiple_bodies")
+    if non_body_solids:
+        warnings.append("non_parametric_solid")
+        if nonempty_bodies:
+            warnings.append("mixed_body_and_non_body")
+    info = {
+        "bodies": bodies,
+        "nonempty_bodies": nonempty_bodies,
+        "non_body_solids": non_body_solids,
+        "body_member_names": body_member_names,
+        "warnings": warnings,
+    }
+    final_shapes = [body.Shape for body in nonempty_bodies] + [obj.Shape for obj in non_body_solids]
+    if not final_shapes:
+        return None, info
+    if len(final_shapes) == 1:
+        return final_shapes[0], info
+
+    import Part
+
+    return Part.makeCompound(final_shapes), info
 
 
 def _face_summary(index: int, face: Any) -> dict[str, Any]:

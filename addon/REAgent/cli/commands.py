@@ -6,7 +6,6 @@ from pathlib import Path
 from typing import Any, Callable, NamedTuple, Sequence
 
 from REAgent.client.bridge import BridgeClient
-from REAgent.client.executor import _render_attachment
 from REAgent.client.profiles import load_model_client
 from REAgent.client.session import CadSession
 from REAgent.errors import CadError, ProtocolError, REAgentError
@@ -137,50 +136,35 @@ def cmd_run(
     return _run_turn(sess, prompt)
 
 
-def cmd_compare(
+def cmd_verify(
     *,
-    mode: str | None = None,
-    view: str = "isometric",
+    view: str | None = None,
     out_dir: str | Path | None = None,
+    include_hlr: bool | None = None,
+    review: bool = False,
+    prompt: str | None = None,
+    model: str | None = None,
+    profile: str | None = None,
+    max_steps: int | None = None,
     bridge_factory: Callable[[str], BridgeClient] = BridgeClient,
-) -> dict[str, Any]:
-    """Export comparison PNGs under the task directory or an explicit output path."""
-    sess = _attach_session(bridge_factory, require_source=mode in (None, "paired"), allow_source_offline=mode is None)
-    if out_dir is not None:
-        directory = Path(out_dir).resolve()
-    elif sess.workflow is not None and sess.session_dir is not None:
-        directory = sess.session_dir / "compare"
-    else:
-        raise ProtocolError("invalid_output_dir", "Provide --out-dir when there is no active task directory")
+) -> dict[str, Any] | RunReceipt:
+    """Save verification evidence and optionally request a semantic review."""
+    sess = _attach_session(bridge_factory, require_source=True, allow_source_offline=True)
+    if not review:
+        return sess.verify(view=view, out_dir=out_dir, include_hlr=include_hlr)
 
-    chosen_mode = mode or ("paired" if sess.source_binding is not None else "four_view")
-    rendered = sess.render(mode=chosen_mode, view=view)
-    result: dict[str, Any] = {"mode": chosen_mode, "view": view}
-    if chosen_mode == "paired":
-        content = rendered["content"]
-        images = [
-            (image, image.label.replace(":", "_"), content[image.label.split(":", 1)[0]])
-            for image in rendered["attachments"]
-        ]
-        result.update(source=content["source"], target=content["target"])
-    else:
-        image = _render_attachment(rendered, f"target:{chosen_mode}")
-        name = f"target_{view}" if chosen_mode == "single" else "target_four_view"
-        images = [(image, name, rendered)]
-        result["rev"] = rendered.get("rev")
-        if mode is None and (warnings := [warning for warning in sess.warnings if warning["code"] == "source_offline"]):
-            result["warnings"] = warnings
-
-    directory.mkdir(parents=True, exist_ok=True)
-    files = []
-    for image, name, info in images:
-        path = directory / f"{name}.png"
-        path.write_bytes(image.data)
-        files.append({
-            "label": image.label, "path": str(path), "size_bytes": len(image.data),
-            "width": info["width"], "height": info["height"],
+    report = sess.verify(
+        view=view, out_dir=out_dir, include_hlr=include_hlr, review=True, user_note=prompt or "",
+        model_factory=lambda: load_model_client(config_path=model, profile_name=profile, max_steps=max_steps)[0],
+    )
+    outcome = report["review"]
+    if outcome["status"] in ("error", "cancelled"):
+        return RunReceipt(ok=False, result=report, error={
+            "code": outcome.get("error_code") or "review_failed",
+            "message": outcome.get("error") or "Verification review failed",
+            "details": {"report_path": report["report_path"]},
         })
-    return {**result, "files": files}
+    return report
 
 
 def cmd_save(

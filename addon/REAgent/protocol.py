@@ -14,19 +14,21 @@ DEFAULT_MODEL_EXT = ".FCStd"
 MAX_REQUEST_BYTES = 16 * 1024 * 1024
 LONG_OP_TIMEOUT = 120.0
 
-LONG_BRIDGE_OPS = frozenset({"session_open", "cad_render", "session_save"})
-READONLY_OPS = frozenset({"ping", "cad_inspect", "cad_render"})
+LONG_BRIDGE_OPS = frozenset({"session_open", "session_render", "cad_render", "cad_verify", "session_save"})
+READONLY_OPS = frozenset({"ping", "session_render", "cad_inspect", "cad_render"})
 MUTATING_CAD_OPS = frozenset({"cad_create", "cad_modify", "cad_sketch", "cad_delete", "cad_history"})
-SOURCE_ALLOWED_OPS = frozenset({"ping", "session_open", "session_close", "host_stop", "cad_inspect", "cad_render"})
+SOURCE_ALLOWED_OPS = frozenset({"ping", "session_open", "session_render", "session_close", "host_stop", "cad_inspect", "cad_render"})
 TARGET_ALLOWED_OPS = frozenset({
     "ping",
     "session_open",
     "session_attach_images",
+    "session_render",
     "session_save",
     "session_close",
     "host_stop",
     "cad_inspect",
     "cad_render",
+    "cad_verify",
     "cad_create",
     "cad_modify",
     "cad_sketch",

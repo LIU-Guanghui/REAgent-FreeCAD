@@ -19,7 +19,7 @@ from REAgent.gui.transcript import TranscriptWidget
 from REAgent.gui.worker import SessionWorker
 from REAgent.protocol import DEFAULT_MODEL_EXT
 
-SLASH_COMMANDS: tuple[str, ...] = ("stp2cad", "stl2cad", "drawing2cad", "image2cad", "text2cad", "compact", "status")
+SLASH_COMMANDS: tuple[str, ...] = ("stp2cad", "stl2cad", "drawing2cad", "image2cad", "text2cad", "verify", "compact", "status")
 
 
 def _format_tokens(count: int) -> str:
@@ -200,7 +200,7 @@ class TargetPanel(QtWidgets.QDockWidget):
             value = fn(emit, cancel)
             status = value if action == "new" else self._session.status()
             images = None
-            if action in ("run", "task"):
+            if action in ("run", "task", "verify"):
                 images = self._session.list_images()
             elif action in ("new", "close"):
                 images = []
@@ -231,6 +231,8 @@ class TargetPanel(QtWidgets.QDockWidget):
         if self.busy or self._closing:
             return False
         st = self._view_status
+        if cmd == "verify":
+            return st["chat_active"] and st["workflow"] is not None
         if cmd == "compact":
             return st["chat_active"]
         if cmd in WORKFLOWS:
@@ -241,7 +243,7 @@ class TargetPanel(QtWidgets.QDockWidget):
         st = self._view_status
         busy = self.busy
         locked = busy or self._closing
-        cancellable = self._worker.active_action in ("run", "task", "compact")
+        cancellable = self._worker.active_action in ("run", "task", "compact", "verify")
         pausing = cancellable and self._worker.cancel_requested
         chat_active = st["chat_active"]
 
@@ -380,6 +382,13 @@ class TargetPanel(QtWidgets.QDockWidget):
             else:
                 workflow = self._view_status["workflow"]
                 self.transcript.append_message("error", f"Command '/{cmd}' unavailable while '{workflow}' is active.")
+        elif cmd == "verify":
+            if self._is_slash_available(cmd):
+                self.verify_session(user_note=rest)
+            elif not self._view_status["chat_active"]:
+                self.transcript.append_message("error", "Click 'New chat' before running /verify.")
+            else:
+                self.transcript.append_message("error", "Start a CAD task before running /verify.")
         elif cmd == "compact":
             if self._is_slash_available(cmd):
                 self.compact_session()
@@ -444,6 +453,28 @@ class TargetPanel(QtWidgets.QDockWidget):
         if self._view_status["chat_active"]:
             return False
         return self._submit("new", lambda _emit, _cancel: self._session.start_chat())
+
+    def verify_session(self, user_note: str = "") -> bool:
+        """Verify the active CAD task and review the evidence when a model is configured."""
+        if not self._is_slash_available("verify"):
+            return False
+        clean_note = user_note.strip()
+
+        def job(emit: Callable[[AgentEvent], None], cancel: Event) -> dict[str, Any]:
+            review = self._session.model is not None
+
+            def wrapped_emit(event: AgentEvent) -> None:
+                if event.kind == "verify_summary":
+                    images = self._session.list_images()
+                    event = AgentEvent("verify_summary", event.step, {**event.data, "images": images})
+                emit(event)
+
+            return self._session.verify(review=review, user_note=clean_note, on_event=wrapped_emit, cancel=cancel)
+
+        if not self._submit("verify", job):
+            return False
+        self.transcript.append_message("user", f"/verify {clean_note}" if clean_note else "/verify")
+        return True
 
     def compact_session(self) -> bool:
         if not self._is_slash_available("compact") or not self._has_model():
@@ -547,6 +578,10 @@ class TargetPanel(QtWidgets.QDockWidget):
         if event.kind == "turn_start" and self._active_tool:
             self._active_tool = ""
             self._sync_controls()
+        elif event.kind == "verify_summary":
+            self.transcript.append_message("system", data["summary"])
+            self._set_images(data["images"])
+            self._sync_controls()
         elif event.kind == "text_delta":
             self.transcript.append_stream_delta(data["text"])
         elif event.kind == "assistant_message":
@@ -578,7 +613,12 @@ class TargetPanel(QtWidgets.QDockWidget):
 
     @QtCore.Slot(str, object, object)
     def _on_worker_finished(self, action: str, result: _SessionResult | None, error: dict[str, Any] | None) -> None:
-        self.transcript.finish_stream()
+        review = result.value.get("review") if action == "verify" and error is None else None
+        review_text = review.get("text") if review is not None and review["status"] == "completed" else None
+        if review_text:
+            # A response without deltas still needs an assistant row to finalize.
+            self.transcript.append_stream_delta("")
+        self.transcript.finish_stream(review_text or None)
         if error is not None:
             self._view_status = self._session.status()
             status = "cancelled" if error["code"] == "cancelled" else "error"
@@ -589,6 +629,17 @@ class TargetPanel(QtWidgets.QDockWidget):
                 self._set_images(result.images)
             if action in ("run", "task"):
                 self._show_outcome(result.value.status, result.value.error)
+            elif action == "verify":
+                if review is None:
+                    self.transcript.append_message("system", "Model is not configured; skipped AI semantic review.")
+                elif review["status"] == "cancelled":
+                    self._show_outcome("cancelled", None)
+                elif review["status"] == "error":
+                    self._show_outcome(
+                        "error",
+                        f"{review.get('error_code') or 'review_failed'}: "
+                        f"{review.get('error') or 'Verification review failed'}",
+                    )
             elif action == "new":
                 self._close_image_viewer()
                 self.transcript.clear_messages()

@@ -9,10 +9,11 @@ from pathlib import Path
 import sys
 from typing import Any, Callable, Sequence, TextIO
 
-from REAgent.cli.commands import RunReceipt, cmd_call, cmd_close, cmd_compare, cmd_open, cmd_run, cmd_save, cmd_status, cmd_task
+from REAgent.cli.commands import RunReceipt, cmd_call, cmd_close, cmd_open, cmd_run, cmd_save, cmd_status, cmd_task, cmd_verify
 from REAgent.cli.launcher import launch_instances, stop_instances
 from REAgent.client.prompts import WORKFLOWS
 from REAgent.errors import ProtocolError, REAgentError
+from REAgent.tools import CAD_RENDER_VIEWS
 
 
 class _Parser(argparse.ArgumentParser):
@@ -28,13 +29,18 @@ def _call(op: str, *, args: str | None = None, args_file: str | None = None, **o
     return cmd_call(op, params=params, **options)
 
 
-def _add_model_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--model", dest="config_path", help="Path to models.json or model.json")
-    parser.add_argument("--profile", dest="profile_name", help="Named profile from ~/.reagent/models.json")
-    parser.add_argument("--provider")
-    parser.add_argument("--model-name", dest="model")
-    parser.add_argument("--base-url")
-    parser.add_argument("--protocol")
+def _add_model_args(parser: argparse.ArgumentParser, *, allow_overrides: bool = True) -> None:
+    parser.add_argument(
+        "--model", dest="config_path" if allow_overrides else "model", help="Path to models.json or model.json",
+    )
+    parser.add_argument(
+        "--profile", dest="profile_name" if allow_overrides else "profile", help="Named profile from ~/.reagent/models.json",
+    )
+    if allow_overrides:
+        parser.add_argument("--provider")
+        parser.add_argument("--model-name", dest="model")
+        parser.add_argument("--base-url")
+        parser.add_argument("--protocol")
     parser.add_argument("--max-steps", type=int)
 
 
@@ -79,10 +85,15 @@ def _build_parser() -> tuple[argparse.ArgumentParser, list[str]]:
     run.add_argument("--compact", action="store_true", help="Compact the active conversation history")
     _add_model_args(run)
 
-    compare = add("compare", "Export comparison PNGs", cmd_compare)
-    compare.add_argument("--mode", choices=("single", "four_view", "paired"))
-    compare.add_argument("--view")
-    compare.add_argument("--out-dir")
+    verify = add("verify", "Verify the current task and export its evidence", cmd_verify)
+    verify.add_argument("--view", choices=("four_view", *CAD_RENDER_VIEWS), default=None)
+    verify.add_argument("--out-dir", help="Output directory (defaults to <task_dir>/verify)")
+    hlr = verify.add_mutually_exclusive_group()
+    hlr.add_argument("--hlr", dest="include_hlr", action="store_true", default=None)
+    hlr.add_argument("--no-hlr", dest="include_hlr", action="store_false")
+    verify.add_argument("--review", action="store_true", default=False, help="Request an AI review after saving the report")
+    verify.add_argument("--prompt", default=None, help="Optional review focus")
+    _add_model_args(verify, allow_overrides=False)
 
     save = add("save", "Save the bound Target document to .FCStd", cmd_save)
     save.add_argument("--path")
@@ -116,13 +127,15 @@ def main(argv: Sequence[str] | None = None, *, stream: TextIO | None = None) -> 
     try:
         with redirect_stdout(stream):
             options = vars(parser.parse_args(tokens))
+        command = options.pop("command")
+        if command == "verify" and options.get("prompt") is not None and not options["review"]:
+            raise ProtocolError("invalid_args", "--prompt requires --review")
     except ProtocolError as exc:
         print(json.dumps(_envelope(False, None, error=exc.to_dict()), ensure_ascii=False, indent=2), file=stream)
         return 2
     except SystemExit:
         return 0
 
-    command = options.pop("command")
     handler = options.pop("handler")
     try:
         result = handler(**options)

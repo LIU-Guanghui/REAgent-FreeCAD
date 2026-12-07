@@ -49,7 +49,7 @@ After installation, `<FreeCAD installation directory>/Mod/REAgent/InitGui.py` sh
 
 ## CLI example
 
-**REAgent** provides a 10-command CLI (`python -m REAgent`): `launch`, `stop`, `status`, `open`, `task`, `run`, `compare`, `save`, `close`, and `call`.
+**REAgent** provides a 10-command CLI (`python -m REAgent`): `launch`, `stop`, `status`, `open`, `task`, `run`, `verify`, `save`, `close`, and `call`.
 
 After saving a model profile in `~/.reagent/models.json`, run the script below (adjust `freecad_dir` if needed). It launches an isolated Target FreeCAD instance, opens a session, creates a 10 mm cube via `text2cad`, saves it as `.FCStd`, releases the binding, and closes the CLI-managed instance:
 
@@ -81,6 +81,7 @@ try:
         "--prompt", "Create a solid 10 mm x 10 mm x 10 mm box at the origin.",
         "--run",
     )
+    print(run_cli("verify")["status"])
     saved = run_cli("save")
     print(saved["path"])
 finally:

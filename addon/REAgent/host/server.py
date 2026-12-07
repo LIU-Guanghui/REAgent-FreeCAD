@@ -22,6 +22,7 @@ from REAgent.host.primitives import (
     check_doc_writable,
 )
 from REAgent.host.render import cad_render
+from REAgent.host.verify import cad_verify
 from REAgent.host.workspace import attach_reference_images, open_session, save_session
 from REAgent.protocol import (
     HOST,
@@ -40,6 +41,7 @@ from REAgent.tools import normalize_tool_args
 _CAD_HANDLERS = {
     "cad_inspect": cad_inspect,
     "cad_render": cad_render,
+    "cad_verify": cad_verify,
     "cad_create": cad_create,
     "cad_modify": cad_modify,
     "cad_sketch": cad_sketch,
@@ -241,6 +243,19 @@ class BridgeServer:
                 return save_session(session, args, gui=self._gui)
             if op == "session_attach_images":
                 return attach_reference_images(session, args)
+            if op == "session_render":
+                frame_box = args.pop("frame_box", None)
+                if args.get("mode", "four_view") not in ("single", "four_view"):
+                    raise ProtocolError("invalid_request", "session_render supports only single or four_view mode")
+                tool_args = normalize_tool_args("cad_render", args)
+                tool_args.pop("workspace", None)
+                return cad_render(session, **tool_args, frame_box=frame_box)
+
+            if op == "cad_verify":
+                workflow = args.pop("workflow", None)
+                source_path = args.pop("source_path", None)
+                normalize_tool_args("cad_verify", args)
+                return cad_verify(session, workflow=workflow, source_path=source_path)
 
             tool_args = normalize_tool_args(op, args)
             tool_args.pop("workspace", None)

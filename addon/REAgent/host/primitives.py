@@ -6,7 +6,15 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from REAgent.errors import CadError
-from REAgent.host.properties import apply_properties, inspect_properties, list_geometry_page, object_bbox, resolve_object
+from REAgent.host.properties import (
+    apply_properties,
+    inspect_properties,
+    list_geometry_page,
+    object_bbox,
+    resolve_object,
+    select_primary_shape,
+    shape_tight_bbox,
+)
 from REAgent.host.sketch import build_sketch, inspect_sketch_constraints, update_sketch_constraints
 from REAgent.protocol import SessionBinding
 from REAgent.tools import has_topology_subelements
@@ -150,7 +158,13 @@ def cad_inspect(
             if bbox is not None:
                 row["bbox"] = bbox
             objects.append(row)
-        return {"document": doc.Name, "rev": rev, "objects": objects}
+        primary_shape, _ = select_primary_shape(doc)
+        return {
+            "document": doc.Name,
+            "rev": rev,
+            "objects": objects,
+            "primary_bbox": shape_tight_bbox(primary_shape) if primary_shape is not None else None,
+        }
 
     obj = resolve_object(doc, object_name)
     if geometry is not None:

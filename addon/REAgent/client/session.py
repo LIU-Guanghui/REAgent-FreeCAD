@@ -14,16 +14,53 @@ import uuid
 from REAgent.agent.contracts import AgentConfig, AgentEvent, AgentResult
 from REAgent.agent.loop import AgentLoop
 from REAgent.client.bridge import BridgeClient
-from REAgent.client.executor import CadToolExecutor, NoOpToolExecutor, render_paired_views
+from REAgent.client.executor import (
+    CadToolExecutor,
+    NoOpToolExecutor,
+    SourceRenderUnavailable,
+    check_verify_cancelled,
+    render_paired_views,
+    render_workspace_view,
+)
 from REAgent.client.journal import SessionJournal
-from REAgent.client.prompts import WORKFLOWS, build_system_prompt, build_task_prompt
+from REAgent.client.prompts import (
+    WORKFLOWS,
+    build_system_prompt,
+    build_task_prompt,
+    build_verify_review_prompt,
+    format_verify_summary,
+)
 from REAgent.client.store import CliStateStore
 from REAgent.errors import CadError, ConfigError, ModelError, ProtocolError, REAgentError
 from REAgent.model.contracts import Attachment, Message, ModelClient, ToolDef, Usage
 from REAgent.protocol import DEFAULT_MODEL_EXT, SessionBinding
-from REAgent.tools import TOOLS_BY_NAME
+from REAgent.tools import CAD_RENDER_VIEWS, TOOLS_BY_NAME
 
 __all__ = ["CadSession"]
+
+_VERIFY_STATUSES = ("pass", "warn", "needs_review", "fail")
+_VERIFY_REVIEW_REQUEST = "[Verification review]"
+
+
+def _review_context(messages: Sequence[Message]) -> list[tuple[str, str]]:
+    """Keep recent conversation text and the latest user message for review."""
+    # The latest instruction can follow the task guide in the same message.
+    history = [
+        (message.role, text[-600:]) for message in messages
+        if message.role in ("user", "assistant")
+        and (text := message.text.strip())
+        and not text.startswith(_VERIFY_REVIEW_REQUEST)
+    ]
+    recent = history[-4:]
+    if not any(role == "user" for role, _ in recent):
+        latest_user = next((row for row in reversed(history) if row[0] == "user"), None)
+        if latest_user is not None:
+            recent.insert(0, latest_user)
+    return recent
+
+
+def _review_check(check_id: str, summary: str, **details: Any) -> dict[str, Any]:
+    return {"id": check_id, "status": "needs_review", "summary": summary, "details": details}
 
 
 class CadSession:
@@ -51,6 +88,7 @@ class CadSession:
         self.session_dir: Path | None = None
         self.target_binding: SessionBinding | None = None
         self.source_binding: SessionBinding | None = None
+        self._stored_source_binding: SessionBinding | None = None
         self.source_info: dict[str, Any] | None = None
         self.warnings: list[dict[str, Any]] = []
         self.reference_images: list[dict[str, Any]] = []
@@ -154,12 +192,6 @@ class CadSession:
         task_dir.mkdir(parents=True, exist_ok=True)
         target_binding = source_binding = None
         try:
-            target = self.target.open_session(
-                session_id=session_id,
-                session_dir=str(task_dir),
-                reference_images=reference_images,
-            )
-            target_binding = target["binding"]
             if source_path is not None:
                 source = self.source.open_session(
                     session_id=session_id, session_dir=str(task_dir), source_path=source_path,
@@ -168,8 +200,15 @@ class CadSession:
                 self.source_info = source["source_info"]
                 self.warnings = source["warnings"]
 
+            target = self.target.open_session(
+                session_id=session_id,
+                session_dir=str(task_dir),
+                reference_images=reference_images,
+            )
+            target_binding = target["binding"]
             self.target_binding = target_binding
             self.source_binding = source_binding
+            self._stored_source_binding = source_binding
             self.reference_images = target["reference_images"]
             self.workflow = workflow
             self.session_dir = task_dir
@@ -215,7 +254,7 @@ class CadSession:
         if workflow is not None and (not isinstance(workflow, str) or workflow not in WORKFLOWS):
             raise ConfigError("invalid_workflow", f"Unsupported stored workflow {workflow!r}")
         target = self._stored_binding(data, "target", session_id)
-        source = self._stored_binding(data, "source", session_id) if require_source else None
+        source = self._stored_binding(data, "source", session_id)
         if target is None and (workflow is not None or data.get("source") is not None):
             raise CadError("session_mismatch", "Stored CAD task requires a Target binding")
 
@@ -224,7 +263,7 @@ class CadSession:
         warnings = data.get("warnings") or []
         if target is not None and not closing:
             target_binding = self._match_live(self.target, target, ping)
-        if source is not None:
+        if require_source and source is not None:
             try:
                 source_binding = source if closing else self._match_live(self.source, source, ping)
             except CadError as exc:
@@ -246,6 +285,7 @@ class CadSession:
         self.workflow = workflow
         self.target_binding = target_binding
         self.source_binding = source_binding
+        self._stored_source_binding = source
         self.warnings = warnings
         self.source_info = data.get("source_info")
         self.reference_images = data.get("reference_images") or []
@@ -423,12 +463,241 @@ class CadSession:
         self._persist_session()
         return changed
 
-    def render(self, *, workspace: str = "target", mode: str = "four_view", view: str = "isometric") -> dict[str, Any]:
-        """Render workspace views for direct export."""
-        if mode == "paired":
-            summary, attachments = render_paired_views(self._binding_for("source"), self._binding_for("target"), view=view)
-            return {"content": summary, "attachments": attachments}
-        return self.call("cad_render", {"mode": mode, "view": view}, workspace=workspace)
+    def verify(
+        self,
+        *,
+        out_dir: str | Path | None = None,
+        view: str | None = None,
+        include_hlr: bool | None = None,
+        review: bool = False,
+        user_note: str = "",
+        model_factory: Callable[[], ModelClient] | None = None,
+        on_event: Callable[[AgentEvent], None] | None = None,
+        cancel: Any = None,
+    ) -> dict[str, Any]:
+        """Save deterministic verification evidence and optionally request a read-only review."""
+        workflow = self.workflow
+        if workflow is None:
+            raise CadError("no_active_workflow", "Start a CAD task before verifying its result")
+        target_binding = self._require_target()
+        target_view = "four_view" if view is None else view
+        if target_view != "four_view" and target_view not in CAD_RENDER_VIEWS:
+            raise ProtocolError("invalid_view", f"Unsupported verification view {target_view!r}")
+
+        check_verify_cancelled(cancel)
+        receipt = self.target.call(
+            "cad_verify", {"workflow": workflow, "source_path": (self.source_info or {}).get("source_path")},
+            binding=target_binding,
+        )
+        check_verify_cancelled(cancel)
+        checks = list(receipt["checks"])
+        if workflow == "drawing2cad" and any(
+            warning.get("code") == "dxf_dimension_entities" or "DIMENSION" in warning.get("message", "").upper()
+            for warning in self.warnings
+        ):
+            checks.append(_review_check("dxf_dimension_override", "Confirm DXF DIMENSION values and overrides against the drawing"))
+
+        verify_dir = Path(out_dir).resolve() if out_dir is not None else self.session_dir / "verify"
+        verify_dir.mkdir(parents=True, exist_ok=True)
+        report_version = f"{time.time_ns()}-{uuid.uuid4().hex[:8]}"
+        report = {
+            **receipt,
+            "workflow": workflow,
+            "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "report_version": report_version,
+            "checks": checks,
+            "warnings": [*self.warnings, *receipt["warnings"]],
+            "review": None,
+        }
+        attachments = self._capture_verify_views(report, verify_dir, (self.target, target_binding), target_view, include_hlr, cancel)
+        report["status"] = max((row["status"] for row in checks), key=_VERIFY_STATUSES.index, default="pass")
+        report_path = verify_dir / "report.json"
+        report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+        summary = format_verify_summary(report)
+        event_data = {
+            "summary": summary, "report_path": str(report_path),
+            "status": report["status"], "report_version": report_version,
+        }
+        if self._journal is not None:
+            self._journal.record("verify", **event_data)
+        if on_event is not None:
+            on_event(AgentEvent("verify_summary", 0, event_data))
+
+        if review:
+            report["review"] = self._review_verification(report, attachments, summary, user_note, model_factory, on_event, cancel)
+            report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return {**report, "report_path": str(report_path)}
+
+    def _capture_verify_views(
+        self,
+        report: dict[str, Any],
+        verify_dir: Path,
+        target: tuple[BridgeClient, SessionBinding],
+        view: str,
+        include_hlr: bool | None,
+        cancel: Any,
+    ) -> tuple[Attachment, ...]:
+        workflow = report["workflow"]
+        render_meta = {"scale_mode": "single_target", "reason": None}
+        source_render = target_render = None
+        source_issue = None
+        if workflow in ("stp2cad", "stl2cad", "drawing2cad"):
+            if self.source_binding is None:
+                source_issue = "source_offline"
+            else:
+                source = self._binding_for("source")
+                try:
+                    if workflow == "drawing2cad":
+                        source_render = render_workspace_view(source, view="top", cancel=cancel)
+                        render_meta = {"scale_mode": "independent_fit", "reason": "source_no_3d_bbox"}
+                    else:
+                        paired, (source_image, target_image) = render_paired_views(
+                            source, target, view=view, source_bbox=(self.source_info or {}).get("bbox"),
+                            target_bbox=(report["target"] or {}).get("bbox"), cancel=cancel,
+                        )
+                        source_render = paired["source"], source_image
+                        target_render = paired["target"], target_image
+                        render_meta = {
+                            "scale_mode": paired["scale_mode"], "reason": paired["scale_reason"],
+                            "frame_box": paired["frame_box"],
+                        }
+                except SourceRenderUnavailable as exc:
+                    source_issue = "source_document_closed" if exc.code == "document_closed" else "source_offline"
+        if source_issue is not None:
+            message = (
+                "The bound Source document is closed" if source_issue == "source_document_closed"
+                else "The bound Source bridge is offline"
+            )
+            report["checks"].append(_review_check("source_render", message, reason=source_issue))
+            if not any(warning.get("code") == source_issue for warning in report["warnings"]):
+                report["warnings"].append({"code": source_issue, "message": message})
+            render_meta["reason"] = source_issue
+        if target_render is None:
+            target_render = render_workspace_view(target, view=view, cancel=cancel)
+
+        hlr_requested = workflow == "drawing2cad" if include_hlr is None else bool(include_hlr)
+        hlr_render = None
+        if not hlr_requested:
+            hlr_reason = "disabled_by_user" if include_hlr is False else "disabled_by_default"
+        elif report["target"] is None:
+            hlr_reason = "no_target_solid"
+        else:
+            try:
+                hlr_render = render_workspace_view(target, view="hlr", cancel=cancel)
+            except CadError as exc:
+                if exc.code not in ("hlr_unavailable", "no_target_solid"):
+                    raise
+                hlr_reason = exc.code
+            else:
+                hlr_reason = None
+        check_verify_cancelled(cancel)
+
+        files = []
+        attachments = []
+
+        def save_view(render: tuple[dict[str, Any], Attachment]) -> str:
+            metadata, image = render
+            role, direction = image.label.split(":", 1)
+            kind = "hlr" if direction == "hlr" else "render"
+            filename = "target_hlr_three_view.png" if kind == "hlr" else f"{role}_{direction}.png"
+            path = verify_dir / filename
+            path.write_bytes(image.data)
+            files.append({
+                "label": image.label, "role": role, "kind": kind, "path": str(path),
+                "width": metadata["width"], "height": metadata["height"], "size_bytes": len(image.data),
+            })
+            attachments.append(image)
+            return str(path)
+
+        source_path = save_view(source_render) if source_render is not None else None
+        target_path = save_view(target_render)
+        hlr_path = save_view(hlr_render) if hlr_render is not None else None
+        left_views = []
+        right_path, right_title = target_path, "TARGET"
+        if source_path is not None:
+            if workflow == "drawing2cad":
+                left_views.append((source_path, "SOURCE DXF (top)"))
+                right_path, right_title = (hlr_path, "TARGET HLR (3-view)") if hlr_path else (target_path, f"TARGET {view}")
+            else:
+                left_views.append((source_path, "SOURCE"))
+        elif workflow == "image2cad":
+            for index, item in enumerate(self.reference_images, 1):
+                path = Path(item["path"])
+                if path.is_file():
+                    left_views.append((str(path.resolve()), f"REFERENCE #{index}"))
+
+        report.update(
+            render_meta=render_meta, files=files,
+            hlr={"requested": hlr_requested, "available": hlr_path is not None, "file": hlr_path, "reason": hlr_reason},
+            pairs=[{
+                "label": f"{left_title} ↔ {right_title}", "left": left_path, "left_title": left_title,
+                "right": right_path, "right_title": right_title,
+            } for left_path, left_title in left_views],
+        )
+        return tuple(attachments)
+
+    def _review_verification(
+        self,
+        report: dict[str, Any],
+        attachments: tuple[Attachment, ...],
+        summary: str,
+        user_note: str,
+        model_factory: Callable[[], ModelClient] | None,
+        on_event: Callable[[AgentEvent], None] | None,
+        cancel: Any,
+    ) -> dict[str, Any]:
+        if cancel is not None and cancel.is_set():
+            return {"status": "cancelled", "text": "", "usage": None, "error": "Cancelled before semantic review"}
+
+        partial_text = []
+
+        def on_text(text: str) -> None:
+            if text:
+                partial_text.append(text)
+                if on_event is not None:
+                    on_event(AgentEvent("text_delta", 0, {"text": text}))
+
+        try:
+            if self.model is None and model_factory is not None:
+                self.model = model_factory()
+                if self.model is not None and self._loop is not None:
+                    self._loop._model = self.model
+            loop = self._prepare_loop_for_turn()
+            workflow = report["workflow"]
+            if workflow == "image2cad":
+                attachments = (*attachments, *self._load_reference_attachments())
+
+            check_verify_cancelled(cancel)
+            system_prompt, user_text = build_verify_review_prompt(
+                report, workflow=workflow, task_goal=self._task_goal or "", user_note=user_note,
+                conversation_context=_review_context(loop.messages),
+            )
+            messages = (
+                Message(role="system", text=system_prompt),
+                Message(role="user", text=user_text, attachments=attachments),
+            )
+            response = self.model.complete(messages, (), cancel=cancel, on_text=on_text)
+            check_verify_cancelled(cancel)
+
+            request = f"{_VERIFY_REVIEW_REQUEST}\n{summary}"
+            if user_note.strip():
+                request += f"\nReview focus: {user_note.strip()}"
+            loop.append_exchange(request, response.message.text, usage=response.usage)
+            self._usage = loop.usage
+            self._store.persist_conversation(self._session_id, loop.messages, loop.usage)
+            self._persist_session()
+            if self._journal is not None:
+                self._journal.set_meta(usage=self._usage.to_dict())
+                self._journal.flush()
+        except (REAgentError, OSError) as exc:
+            code = getattr(exc, "code", None)
+            cancelled = code == "cancelled" or (cancel is not None and cancel.is_set())
+            return {
+                "status": "cancelled" if cancelled else "error", "text": "".join(partial_text),
+                "usage": None, "error": str(exc), "error_code": code,
+            }
+        return {"status": "completed", "text": response.message.text, "usage": response.usage.to_dict(), "error": None}
 
     def call(self, op: str, params: dict[str, Any] | None = None, *, workspace: str = "target") -> dict[str, Any]:
         """Call a bound workspace directly, routing model saves through save()."""
@@ -439,6 +708,10 @@ class CadSession:
                 raise ProtocolError("role_forbidden", "session_save is forbidden on Source")
             return self.save((params or {}).get("path"))
         client, binding = self._binding_for(workspace)
+        if op == "cad_verify" and workspace == "target":
+            params = dict(params or {})
+            params.setdefault("workflow", self.workflow)
+            params.setdefault("source_path", (self.source_info or {}).get("source_path"))
         return client.call(op, params, binding=binding)
 
     def save(self, path: str | Path | None = None) -> dict[str, Any]:
@@ -474,6 +747,7 @@ class CadSession:
                     raise
             if role == "source":
                 self.source_binding = None
+                self._stored_source_binding = None
         if self._journal is not None:
             self._journal.record("session_closed", "Session closed")
         self._store.cleanup(self._session_id)
@@ -511,7 +785,7 @@ class CadSession:
         }
 
     def list_images(self) -> list[dict[str, str]]:
-        """List reference images and captured renders in display order."""
+        """List reference images, modeling renders, and the latest default verification artifacts."""
         entries = []
         for item in self.reference_images:
             path = Path(item["path"])
@@ -520,6 +794,46 @@ class CadSession:
         if self.workflow is not None and self.session_dir is not None:
             for png in sorted((self.session_dir / "renders").glob("*.png")):
                 entries.append({"label": png.stem, "path": str(png), "kind": "render"})
+            entries.extend(self._verify_image_entries(self.session_dir / "verify" / "report.json"))
+        return entries
+
+    @staticmethod
+    def _verify_image_entries(report_path: Path) -> list[dict[str, str]]:
+        try:
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            version = report["report_version"]
+        except (OSError, ValueError, KeyError, TypeError):
+            return []
+        if not isinstance(version, str) or not version:
+            return []
+
+        def image_rows(key: str, fields: tuple[str, ...]) -> list[dict[str, str]]:
+            rows = report.get(key)
+            if not isinstance(rows, list):
+                return []
+            return [
+                row for row in rows if isinstance(row, dict)
+                and all(isinstance(row.get(field), str) for field in fields)
+            ]
+
+        entries = []
+        paired_paths = set()
+        for pair in image_rows("pairs", ("left", "right", "label", "left_title", "right_title")):
+            left, right = pair["left"], pair["right"]
+            if Path(left).is_file() and Path(right).is_file():
+                entries.append({
+                    "kind": "verify_pair", "label": pair["label"], "path": right,
+                    "left_path": left, "left_title": pair["left_title"], "right_path": right,
+                    "right_title": pair["right_title"], "artifact_version": version,
+                })
+                paired_paths.update((left, right))
+        for item in image_rows("files", ("path", "label", "role")):
+            path = item["path"]
+            if path not in paired_paths and Path(path).is_file():
+                entries.append({
+                    "kind": "verify", "role": item["role"], "label": item["label"], "path": path,
+                    "artifact_version": version,
+                })
         return entries
 
     def _require_target(self) -> SessionBinding:
@@ -575,6 +889,8 @@ class CadSession:
             executor = CadToolExecutor(
                 self.target, self.target_binding,
                 source=self.source, source_binding=self.source_binding,
+                source_bbox=(self.source_info or {}).get("bbox"),
+                workflow=self.workflow, source_path=(self.source_info or {}).get("source_path"),
                 renders_dir=self.session_dir / "renders" if self.session_dir is not None else None,
                 journal=self._journal,
             )
@@ -620,6 +936,8 @@ class CadSession:
     def _persist_session(self) -> None:
         payload = self.status()
         payload.pop("last_usage")
+        if source := self.source_binding or self._stored_source_binding:
+            payload["source"] = source.to_dict()
         payload["pending_task_prompt"] = self._pending_task_prompt
         payload["task_goal"] = self._task_goal
         self._store.persist_session(self._session_id, payload)

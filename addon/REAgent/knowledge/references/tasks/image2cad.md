@@ -1,13 +1,12 @@
-Read when: Reconstructing from pinned reference image(s) (`image2cad`).
+Read when: Reconstructing from pinned reference images (`image2cad`).
 
 ## Task Strategy (`image2cad`)
 
-1. Examine all original reference images pinned to the initial user message and retained across compaction. Identify the overall silhouette, symmetry, local details, and relative proportions.
-2. Transfer a supplied numeric dimension only within a plane with a known common scale. Account for perspective distortion and occlusion.
-3. Ask the user to clarify an unknown absolute scale or a critical obscured dimension. If the user directs you to proceed, state the scale or dimension assumed for the model.
+1. Examine every pinned reference image. Compare the shared silhouette, proportions, and evidence of symmetry across the available viewpoints.
+2. Account for perspective and occlusion. Transfer an exact dimension only within a plane with a known common scale. Ask the user to resolve uncertain scale or obscured geometry that materially affects the model.
 
-## Verification & Delivery Rules (`image2cad`)
+## Self-check & Verification (`image2cad`)
 
-- Verify each exact dimension given by the user with `cad_inspect`, including `bbox.size_mm` for overall size. Report the measured values against those requirements.
-- Compare image-derived shapes and proportions to the reference images with `cad_render(mode="single", view=...)` using the closest orthogonal or `iso_x{p|m}_y{p|m}_z{p|m}` angle. Supplement that comparison with `cad_render(mode="four_view")` to check overall form. Report image-derived geometry and proportions as estimates.
-- Cross-check assumptions about unseen back or internal geometry against any other supplied views or explicit requirements. List assumptions that remain unverified.
+- Run `cad_verify` before delivery to confirm overall model health and bounds, and use `cad_inspect` to check dimensions supplied by the user or supported by a known scale.
+- Choose the closest `cad_render(mode="single", view=...)` angle to each reference and use `cad_render(mode="four_view")` for overall form. Look for mismatches in silhouette, proportions, or symmetry across the references.
+- Report dimensions verified by measurement, proportions estimated from the images, and assumptions about occluded or unseen regions.

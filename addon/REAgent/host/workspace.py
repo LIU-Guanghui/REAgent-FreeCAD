@@ -28,12 +28,25 @@ def _mark_source_readonly(doc: Any) -> None:
                     container.setEditorMode(prop, 1)
 
 
+def load_step_shape(path: str) -> Any:
+    """Read STEP geometry into memory."""
+    import Part
+
+    shape = Part.Shape()
+    shape.read(path)
+    return shape
+
+
+def load_stl_mesh(path: str) -> Any:
+    """Read STL mesh facets into memory."""
+    import Mesh
+
+    return Mesh.Mesh(path)
+
+
 def _import_source_document(doc: Any, ext: str, source_path: str, app: Any) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     if ext in (".stp", ".step"):
-        import Part
-
-        shape = Part.Shape()
-        shape.read(source_path)
+        shape = load_step_shape(source_path)
         if shape.isNull() or not shape.isValid() or not (solid_count := len(shape.Solids)):
             raise CadError("invalid_source_geometry", "STEP source must contain at least one valid solid")
         obj = doc.addObject("Part::Feature", "Source")
@@ -47,9 +60,7 @@ def _import_source_document(doc: Any, ext: str, source_path: str, app: Any) -> t
         }, []
 
     if ext == ".stl":
-        import Mesh
-
-        mesh = Mesh.Mesh(source_path)
+        mesh = load_stl_mesh(source_path)
         facets = mesh.CountFacets
         if facets <= 0:
             raise CadError("invalid_source_geometry", "STL source contains no mesh facets")

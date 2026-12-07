@@ -59,11 +59,14 @@ TOOLS_BY_NAME: dict[str, ToolSpec] = {
         },
     ),
     "cad_render": ToolSpec(
-        description="Render single view, 4-view orthographic grid, or paired Source/Target views.",
+        description=(
+            "Render a single view, 4-view orthographic grid, paired Source/Target views, "
+            "or Target-only orthographic HLR three-view (solid visible lines, dashed hidden lines)."
+        ),
         input_schema={
             "type": "object",
             "properties": {
-                "mode": {"type": "string", "enum": ["single", "four_view", "paired"], "default": "four_view"},
+                "mode": {"type": "string", "enum": ["single", "four_view", "paired", "hlr"], "default": "four_view"},
                 "view": {
                     "type": "string",
                     "enum": ["four_view", *CAD_RENDER_VIEWS],
@@ -151,6 +154,13 @@ TOOLS_BY_NAME: dict[str, ToolSpec] = {
             "required": ["action"],
             "additionalProperties": False,
         },
+    ),
+    "cad_verify": ToolSpec(
+        description=(
+            "Check Target model health, B-Rep validity, geometry, and STEP/STL agreement deterministically. "
+            "Returns JSON without generating images or changing the document. Use at milestones and before delivery."
+        ),
+        input_schema={"type": "object", "properties": {}, "additionalProperties": False},
     ),
 }
 
@@ -241,6 +251,9 @@ def normalize_tool_args(name: str, args: Any) -> dict[str, Any]:
                 raise ProtocolError("invalid_tool_args", f"Field '{field}' must be str, got {type(val).__name__}")
             if "enum" in fschema and val not in fschema["enum"]:
                 raise ProtocolError("invalid_tool_args", f"Field '{field}' must be one of {fschema['enum']}, got {val!r}")
+
+    if name == "cad_render" and out.get("mode") == "hlr" and out.get("workspace") == "source":
+        raise ProtocolError("invalid_tool_args", "HLR projection is only supported on the target workspace")
 
     if name == "cad_sketch":
         if "update_constraints" in out:

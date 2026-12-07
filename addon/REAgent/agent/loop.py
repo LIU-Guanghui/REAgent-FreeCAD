@@ -70,6 +70,12 @@ class AgentLoop:
         self._messages = list(messages)
         self.last_usage = None
 
+    def append_exchange(self, user_text: str, assistant_text: str, *, usage: Usage | None = None) -> None:
+        """Record a text-only exchange while preserving the modeling turn's context watermark."""
+        self._messages.extend((Message(role="user", text=user_text), Message(role="assistant", text=assistant_text)))
+        if usage is not None:
+            self.usage = self.usage.add(usage)
+
     def set_original_goal(self, goal: str | None) -> None:
         """Record an explicit reconstruction goal to preserve across later compactions."""
 

@@ -184,6 +184,9 @@ class _ViewerItem:
     label: str
     right: dict[str, str]
     left: dict[str, str] | None = None
+    left_title: str | None = None
+    right_title: str | None = None
+    artifact_version: str | None = None
 
     @property
     def key(self) -> str:
@@ -193,13 +196,28 @@ class _ViewerItem:
 
 def _group_viewer_items(entries: list[dict[str, str]]) -> list[_ViewerItem]:
     groups: dict[str | tuple[str, str], dict[str, dict[str, str]]] = {}
+    verification = []
     for entry in entries:
-        path = entry["path"]
-        if entry["kind"] == "render" and (match := _PAIRED_CAPTURE_RE.match(Path(path).name)):
-            sequence, role, view = match.groups()
-            groups.setdefault((sequence, view), {})[role] = entry
+        kind = entry["kind"]
+        if kind == "verify_pair":
+            left_title, right_title = entry["left_title"], entry["right_title"]
+            verification.append(_ViewerItem(
+                entry["label"],
+                right={"label": right_title, "path": entry["right_path"], "kind": "verify"},
+                left={"label": left_title, "path": entry["left_path"], "kind": "verify"},
+                left_title=left_title,
+                right_title=right_title,
+                artifact_version=entry.get("artifact_version"),
+            ))
+        elif kind == "verify":
+            verification.append(_ViewerItem(entry["label"], entry, artifact_version=entry.get("artifact_version")))
         else:
-            groups[path] = {"single": entry}
+            path = entry["path"]
+            if kind == "render" and (match := _PAIRED_CAPTURE_RE.match(Path(path).name)):
+                sequence, role, view = match.groups()
+                groups.setdefault((sequence, view), {})[role] = entry
+            else:
+                groups[path] = {"single": entry}
 
     items = []
     for key, group in groups.items():
@@ -209,7 +227,7 @@ def _group_viewer_items(entries: list[dict[str, str]]) -> list[_ViewerItem]:
         else:
             entry = next(iter(group.values()))
             items.append(_ViewerItem(entry["label"], entry))
-    return items
+    return [*items, *verification]
 
 
 class ImageViewerDialog(QtWidgets.QDialog):
@@ -296,7 +314,7 @@ class ImageViewerDialog(QtWidgets.QDialog):
             view.fit_image()
 
     def update_entries(self, entries: list[dict[str, str]]) -> None:
-        """Keep the current selection if present, otherwise select the newest item."""
+        """Refresh changed images, keeping the current selection when possible."""
         items = _group_viewer_items(entries)
         if items == self._items:
             return
@@ -327,11 +345,15 @@ class ImageViewerDialog(QtWidgets.QDialog):
         images = [(self._view, right)]
         if item.left is not None:
             left = item.left
-            self._left_title.setText(f"SOURCE · {left['label']}")
-            self._right_title.setText(f"TARGET · {right['label']}")
+            self._left_title.setText(item.left_title or f"SOURCE · {left['label']}")
+            self._right_title.setText(item.right_title or f"TARGET · {right['label']}")
             images.insert(0, (self._left_view, left))
         paths = " | ".join(entry["path"] for _, entry in images)
-        failed = [entry["path"] for view, entry in images if not view.set_image(QtGui.QPixmap(entry["path"]))]
+        # Decode directly because the file-name pixmap cache can survive a same-path overwrite.
+        failed = [
+            entry["path"] for view, entry in images
+            if not view.set_image(QtGui.QPixmap.fromImageReader(QtGui.QImageReader(entry["path"])))
+        ]
         if failed:
             self._zoom.setText("—")
             self._info.setText("Unable to load image: " + " | ".join(failed))
