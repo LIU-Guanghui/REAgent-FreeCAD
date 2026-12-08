@@ -8,5 +8,5 @@ Read when: Reconstructing from a triangle mesh STL Source (`stl2cad`).
 ## Self-check & Verification (`stl2cad`)
 
 - Use `cad_verify` to check Target model health and B-Rep validity, then assess bidirectional surface deviation and whether the Source mesh is watertight.
-- Use `cad_render(mode="paired", view="four_view")` to compare Source and Target at a common scale when available. Choose `cad_inspect` measurements and `cad_render(mode="single", view=...)` angles that could distinguish reconstruction error from mesh approximation.
+- Use `cad_render(mode="paired", view="four_view")` to compare Source and Target at a common scale when available. Smooth analytic geometry and a discrete triangle mesh inevitably retain chordal deviation; choose `cad_inspect` measurements and `cad_render(mode="single", view=...)` angles that distinguish true reconstruction errors from mesh approximation, and rework only real geometric or feature discrepancies without degrading features to mimic facets.
 - Report measured agreement, estimates limited by chordal approximation, and assumptions about occluded or unseen interior geometry that the mesh cannot confirm.

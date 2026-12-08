@@ -29,7 +29,7 @@ Every item in `geometry` requires a unique string `"id"`, `"kind"`, and optional
 
 ## Exact Supported Constraints (`15` Kinds)
 
-Point references format: `{"geometry_id": "<id>", "position": "start" | "end" | "center"}`.
+Every item in `constraints` requires a non-empty string `"kind"` matching one of the names below. Point references format: `{"geometry_id": "<id>", "position": "start" | "end" | "center"}`.
 
 - `Coincident`: `first_point`, `second_point`
 - `Horizontal` / `Vertical`: `geometry_id` OR (`first_point`, `second_point`)

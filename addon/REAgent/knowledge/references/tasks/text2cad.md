@@ -3,7 +3,7 @@ Read when: Modeling directly from natural-language specifications (`text2cad`).
 ## Task Strategy (`text2cad`)
 
 1. Extract explicit constraints on geometry, dimensions, quantities, and relative positions from the original request and later revisions.
-2. Confirm missing or conflicting requirements that affect form or function. Record assumptions for choices the user delegates and keep the driving parameters editable.
+2. Confirm missing or conflicting requirements that affect form or function. Choose simple native parameters for minor choices the user delegates, record those assumptions, and keep the driving parameters editable.
 
 ## Self-check & Verification (`text2cad`)
 

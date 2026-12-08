@@ -7,6 +7,6 @@ Read when: Reconstructing from a 2D DXF engineering drawing (`drawing2cad`).
 
 ## Self-check & Verification (`drawing2cad`)
 
-- Run `cad_verify` before delivery to confirm overall model health and bounds, and choose `cad_inspect` measurements that could expose a mismatch with the dimensions or tolerances on the drawing.
+- Run `cad_verify` before delivery to confirm overall model health and bounds, and choose `cad_inspect` measurements that could expose a mismatch with explicit drawing dimensions (using nominal values for toleranced callouts).
 - Compare the DXF `top` view with the corresponding projections and hidden geometry from Target `cad_render(mode="hlr")`. Check orientation and overall form with `cad_render(mode="four_view")`. Choose `cad_render(mode="single", view=...)` when another angle could test an unresolved interpretation.
 - Report confirmed measurements against their original annotations, any dimensions inferred from the views, and unresolved conflicts or assumptions.

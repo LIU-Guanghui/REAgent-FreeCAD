@@ -19,4 +19,4 @@ Choose additive primitives (`PartDesign::Additive*`) to add stock, or subtractiv
 
 - **Position & orientation**: all primitives accept Body-local `Placement` (`{"position": [x, y, z], "axis": [ax, ay, az], "angle_deg": deg}`) and `AttachmentSupport` / `MapMode`.
 - **Single-solid rule**: every subtractive primitive or subsequent additive primitive in a `Body` must leave one valid connected solid matching `Body.AllowCompound`/Tip rules.
-- **Capability scope**: primitives expose fixed geometric parameters; arbitrary 2D contours or complex profile constraints require `cad_sketch` with profile features.
+- **Capability scope**: primitive dimension properties are driving parameters editable in place with `cad_modify`; use primitives when they directly express the geometry, and use `cad_sketch` with profile features for arbitrary 2D contours or complex profile constraints.
