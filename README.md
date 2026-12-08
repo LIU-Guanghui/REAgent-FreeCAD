@@ -1,8 +1,8 @@
-# REAgentFreeCAD
+# REAgent-FreeCAD
 
 English | [简体中文](docs/README.zh-CN.md)
 
-**Reconstruct editable FreeCAD parts with an agent from STP, STL, engineering drawings, images, or text.**
+**Reconstruct editable FreeCAD parts with an agent from STP, STL, drawings, images, or text.**
 
 **REAgent** is an AI assistant running inside FreeCAD. It controls reconstruction from the editable **Target** window and optionally inspects an external reference model in a separate read-only **Source** window.
 
@@ -17,11 +17,11 @@ English | [简体中文](docs/README.zh-CN.md)
 The images below illustrate a reconstructed parametric feature tree in Target and multi-view visual comparisons.
 
 <p align="center">
-  <a href="docs/result.png"><img src="docs/result.png" alt="Reconstructed parametric part and native feature tree in the Target window" width="1024"></a><br>
+  <a href="docs/images/result.png"><img src="docs/images/result.png" alt="Reconstructed parametric part and native feature tree in the Target window" width="1024"></a><br>
 </p>
 
 <p align="center">
-  <a href="docs/comparison.png"><img src="docs/comparison.png" alt="Front, top, right and isometric views comparing Source and Target in the Image window" width="1024"></a><br>
+  <a href="docs/images/comparison.png"><img src="docs/images/comparison.png" alt="Front, top, right and isometric views comparing Source and Target in the Image window" width="1024"></a><br>
 </p>
 
 ## Installation and configuration

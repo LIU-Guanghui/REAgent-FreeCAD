@@ -1,4 +1,4 @@
-# REAgentFreeCAD
+# REAgent-FreeCAD
 
 [English](../README.md) | 简体中文
 
@@ -17,11 +17,11 @@
 下图展示 Target 窗口中的参数化特征树以及多视角对照效果。
 
 <p align="center">
-  <a href="result.png"><img src="result.png" alt="Target 窗口中的参数化重建零件与原生特征树" width="1024"></a><br>
+  <a href="images/result.png"><img src="images/result.png" alt="Target 窗口中的参数化重建零件与原生特征树" width="1024"></a><br>
 </p>
 
 <p align="center">
-  <a href="comparison.png"><img src="comparison.png" alt="Image 窗口中 Source 与 Target 的正视、俯视、右视和等轴测视图对照" width="1024"></a><br>
+  <a href="images/comparison.png"><img src="images/comparison.png" alt="Image 窗口中 Source 与 Target 的正视、俯视、右视和等轴测视图对照" width="1024"></a><br>
 </p>
 
 ## 安装与配置
