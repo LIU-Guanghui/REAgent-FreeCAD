@@ -34,7 +34,7 @@ from REAgent.client.store import CliStateStore
 from REAgent.errors import CadError, ConfigError, ModelError, ProtocolError, REAgentError
 from REAgent.model.contracts import Attachment, Message, ModelClient, ToolDef, Usage
 from REAgent.protocol import DEFAULT_MODEL_EXT, SessionBinding
-from REAgent.tools import CAD_RENDER_VIEWS, TOOLS_BY_NAME
+from REAgent.tools import TOOLS_BY_NAME
 
 __all__ = ["CadSession"]
 
@@ -84,6 +84,7 @@ class CadSession:
 
     def _reset_state(self) -> None:
         self._session_id: str | None = None
+        self.config_path: str | None = None
         self.workflow: str | None = None
         self.session_dir: Path | None = None
         self.target_binding: SessionBinding | None = None
@@ -92,7 +93,6 @@ class CadSession:
         self.source_info: dict[str, Any] | None = None
         self.warnings: list[dict[str, Any]] = []
         self.reference_images: list[dict[str, Any]] = []
-        self.saved_path: str | None = None
         self._pending_task_prompt: str | None = None
         self._task_goal: str | None = None
         self._journal: SessionJournal | None = None
@@ -106,11 +106,6 @@ class CadSession:
     @property
     def chat_active(self) -> bool:
         return self._session_id is not None
-
-    @property
-    def persist_state(self) -> bool:
-        """Report whether the CLI state store is enabled."""
-        return self._store.enabled
 
     @property
     def state_dir(self) -> Path | None:
@@ -130,14 +125,17 @@ class CadSession:
             return self.session_dir / f"{self.target_binding.document}{DEFAULT_MODEL_EXT}"
         return None
 
-    def start_chat(self, *, session_dir: str | Path | None = None) -> dict[str, Any]:
-        """Start a logical chat and optionally remember the future task directory."""
+    def start_chat(self, *, config_path: str | Path | None = None) -> dict[str, Any]:
+        """Start a logical chat with an optional model configuration path."""
         previous_id = self._store.active_session_id()
         previous = self._store.load_session(previous_id)
-        if self.target_binding is not None or (previous is not None and previous.get("target") is not None):
-            raise CadError("session_active", "Close the active CAD session before starting a new chat")
+        if self.chat_active or previous is not None:
+            raise CadError("session_active", "Close the active session before starting a new chat")
+        cfg = Path(config_path).expanduser().resolve() if config_path is not None else None
+        if cfg is not None and not cfg.is_file():
+            raise ConfigError("invalid_model_config", f"Model config file was not found: {cfg}")
         self._reset_state()
-        self.session_dir = Path(session_dir).resolve() if session_dir is not None else None
+        self.config_path = str(cfg) if cfg is not None else None
         self._init_loop()
         self._session_id = uuid.uuid4().hex[:12]
         self._persist_session()
@@ -150,6 +148,7 @@ class CadSession:
         workflow: str,
         source_path: str | None,
         reference_images: Sequence[str] | None,
+        user_prompt: str = "",
     ) -> None:
         if workflow not in WORKFLOWS:
             raise ConfigError("invalid_workflow", f"Unsupported workflow {workflow!r}")
@@ -165,8 +164,13 @@ class CadSession:
                 )
         elif source_path is not None:
             raise ConfigError("invalid_workflow_input", f"Workflow '{workflow}' does not accept a Source CAD file")
-        if workflow == "image2cad" and not reference_images:
+        has_images = bool(reference_images)
+        if workflow == "image2cad" and not has_images:
             raise ConfigError("invalid_workflow_input", "Workflow 'image2cad' requires at least one reference image")
+        if workflow != "image2cad" and has_images:
+            raise ConfigError("invalid_workflow_input", f"Workflow '{workflow}' does not accept reference images")
+        if workflow == "text2cad" and (not user_prompt or not user_prompt.strip()):
+            raise ConfigError("invalid_workflow_input", "Workflow 'text2cad' requires a non-empty prompt")
 
     def start_task(
         self,
@@ -183,12 +187,13 @@ class CadSession:
             raise CadError("no_active_session", "Start a chat before starting a CAD task")
         if self.workflow is not None:
             raise CadError("task_already_active", f"Session already has active workflow '{self.workflow}'")
-        self._validate_workflow_inputs(workflow, source_path, reference_images)
+        self._validate_workflow_inputs(workflow, source_path, reference_images, user_prompt)
         if source_path is not None and self.source is None:
             raise ConfigError("missing_source_bridge", "Source file requires a Source BridgeClient")
 
         previous_dir, previous_loop, previous_usage = self.session_dir, self._loop, self._usage
-        task_dir = Path(session_dir).resolve() if session_dir is not None else self.session_dir or self.default_task_dir(workflow)
+        config_path = self.config_path
+        task_dir = Path(session_dir).resolve() if session_dir is not None else self.default_task_dir(workflow)
         task_dir.mkdir(parents=True, exist_ok=True)
         target_binding = source_binding = None
         try:
@@ -226,6 +231,7 @@ class CadSession:
                         pass
             self._reset_state()
             self._session_id = session_id
+            self.config_path = config_path
             self.session_dir, self._loop, self._usage = previous_dir, previous_loop, previous_usage
             raise
 
@@ -236,10 +242,8 @@ class CadSession:
     def attach(
         self,
         *,
-        session_dir: str | Path | None = None,
         require_source: bool = True,
         allow_source_offline: bool = False,
-        ping: Callable[[BridgeClient], dict[str, Any]] | None = None,
         closing: bool = False,
     ) -> dict[str, Any]:
         """Resume the active CLI session, checking its recorded CAD bindings."""
@@ -247,7 +251,13 @@ class CadSession:
         if session_id is None:
             raise CadError("no_active_session", "No active CLI session")
         data = self._store.load_session(session_id)
-        if data is None or data.get("session_id") != session_id or "target" not in data:
+        if (
+            data is None
+            or data.get("session_id") != session_id
+            or "target" not in data
+            or "config_path" not in data
+            or (data["config_path"] is not None and not isinstance(data["config_path"], str))
+        ):
             raise CadError("session_mismatch", "Active CLI session does not match its stored session metadata")
 
         workflow = data.get("workflow")
@@ -262,26 +272,31 @@ class CadSession:
         source_binding = None
         warnings = data.get("warnings") or []
         if target is not None and not closing:
-            target_binding = self._match_live(self.target, target, ping)
+            target_binding = self._match_live(self.target, target)
         if require_source and source is not None:
             try:
-                source_binding = source if closing else self._match_live(self.source, source, ping)
+                source_binding = source if closing else self._match_live(self.source, source)
             except CadError as exc:
                 if not allow_source_offline or exc.code not in ("bridge_connect_error", "bridge_io_error"):
                     raise
                 warnings = [*warnings, {"code": "source_offline", "message": "The bound Source bridge is offline"}]
 
         stored_dir = data.get("session_dir")
+        if stored_dir is not None and not isinstance(stored_dir, str):
+            raise CadError("session_mismatch", "Stored session directory must be a string or null")
         bound_dir = target_binding.session_dir if target_binding is not None else None
-        active_dir = Path(bound_dir or stored_dir).resolve() if bound_dir or stored_dir else None
-        if active_dir is not None and any(
-            value is not None and Path(value).resolve() != active_dir for value in (stored_dir, session_dir)
+        if (
+            bound_dir is not None
+            and stored_dir is not None
+            and Path(stored_dir).resolve() != Path(bound_dir).resolve()
         ):
-            raise CadError("session_mismatch", f"Session directory does not match the active directory {active_dir}")
+            raise CadError("session_mismatch", f"Session directory does not match the active directory {bound_dir}")
+        active_dir = Path(bound_dir or stored_dir).resolve() if (bound_dir or stored_dir) else None
 
         self._reset_state()
         self._session_id = session_id
-        self.session_dir = active_dir if active_dir is not None else (Path(session_dir).resolve() if session_dir is not None else None)
+        self.config_path = data["config_path"]
+        self.session_dir = active_dir
         self.workflow = workflow
         self.target_binding = target_binding
         self.source_binding = source_binding
@@ -289,7 +304,6 @@ class CadSession:
         self.warnings = warnings
         self.source_info = data.get("source_info")
         self.reference_images = data.get("reference_images") or []
-        self.saved_path = data.get("saved_path")
         self._pending_task_prompt = data.get("pending_task_prompt")
         self._task_goal = data.get("task_goal")
         if isinstance(data.get("usage"), dict):
@@ -314,14 +328,10 @@ class CadSession:
         return binding
 
     @staticmethod
-    def _match_live(
-        client: BridgeClient | None,
-        stored: SessionBinding,
-        ping: Callable[[BridgeClient], dict[str, Any]] | None,
-    ) -> SessionBinding:
+    def _match_live(client: BridgeClient | None, stored: SessionBinding) -> SessionBinding:
         if client is None:
             raise CadError("source_not_bound", "Stored session requires a Source bridge")
-        status = client.ping() if ping is None else ping(client)
+        status = client.ping()
         raw = status.get("binding")
         live = SessionBinding.from_dict(raw) if raw is not None else None
         if live is None or live.role != stored.role or not CliStateStore.binding_matches(stored, live):
@@ -466,12 +476,9 @@ class CadSession:
     def verify(
         self,
         *,
-        out_dir: str | Path | None = None,
-        view: str | None = None,
-        include_hlr: bool | None = None,
         review: bool = False,
         user_note: str = "",
-        model_factory: Callable[[], ModelClient] | None = None,
+        model_factory: Callable[[], ModelClient | None] | None = None,
         on_event: Callable[[AgentEvent], None] | None = None,
         cancel: Any = None,
     ) -> dict[str, Any]:
@@ -480,9 +487,6 @@ class CadSession:
         if workflow is None:
             raise CadError("no_active_workflow", "Start a CAD task before verifying its result")
         target_binding = self._require_target()
-        target_view = "four_view" if view is None else view
-        if target_view != "four_view" and target_view not in CAD_RENDER_VIEWS:
-            raise ProtocolError("invalid_view", f"Unsupported verification view {target_view!r}")
 
         check_verify_cancelled(cancel)
         receipt = self.target.call(
@@ -497,7 +501,7 @@ class CadSession:
         ):
             checks.append(_review_check("dxf_dimension_override", "Confirm DXF DIMENSION values and overrides against the drawing"))
 
-        verify_dir = Path(out_dir).resolve() if out_dir is not None else self.session_dir / "verify"
+        verify_dir = self.session_dir / "verify"
         verify_dir.mkdir(parents=True, exist_ok=True)
         report_version = f"{time.time_ns()}-{uuid.uuid4().hex[:8]}"
         report = {
@@ -509,7 +513,7 @@ class CadSession:
             "warnings": [*self.warnings, *receipt["warnings"]],
             "review": None,
         }
-        attachments = self._capture_verify_views(report, verify_dir, (self.target, target_binding), target_view, include_hlr, cancel)
+        attachments = self._capture_verify_views(report, verify_dir, (self.target, target_binding), cancel)
         report["status"] = max((row["status"] for row in checks), key=_VERIFY_STATUSES.index, default="pass")
         report_path = verify_dir / "report.json"
         report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -526,7 +530,8 @@ class CadSession:
 
         if review:
             report["review"] = self._review_verification(report, attachments, summary, user_note, model_factory, on_event, cancel)
-            report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            if report["review"] is not None:
+                report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         return {**report, "report_path": str(report_path)}
 
     def _capture_verify_views(
@@ -534,11 +539,10 @@ class CadSession:
         report: dict[str, Any],
         verify_dir: Path,
         target: tuple[BridgeClient, SessionBinding],
-        view: str,
-        include_hlr: bool | None,
         cancel: Any,
     ) -> tuple[Attachment, ...]:
         workflow = report["workflow"]
+        view = "four_view"
         render_meta = {"scale_mode": "single_target", "reason": None}
         source_render = target_render = None
         source_issue = None
@@ -576,10 +580,10 @@ class CadSession:
         if target_render is None:
             target_render = render_workspace_view(target, view=view, cancel=cancel)
 
-        hlr_requested = workflow == "drawing2cad" if include_hlr is None else bool(include_hlr)
+        hlr_requested = workflow == "drawing2cad"
         hlr_render = None
         if not hlr_requested:
-            hlr_reason = "disabled_by_user" if include_hlr is False else "disabled_by_default"
+            hlr_reason = "disabled_by_default"
         elif report["target"] is None:
             hlr_reason = "no_target_solid"
         else:
@@ -643,10 +647,10 @@ class CadSession:
         attachments: tuple[Attachment, ...],
         summary: str,
         user_note: str,
-        model_factory: Callable[[], ModelClient] | None,
+        model_factory: Callable[[], ModelClient | None] | None,
         on_event: Callable[[AgentEvent], None] | None,
         cancel: Any,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | None:
         if cancel is not None and cancel.is_set():
             return {"status": "cancelled", "text": "", "usage": None, "error": "Cancelled before semantic review"}
 
@@ -661,7 +665,9 @@ class CadSession:
         try:
             if self.model is None and model_factory is not None:
                 self.model = model_factory()
-                if self.model is not None and self._loop is not None:
+                if self.model is None:
+                    return None
+                if self._loop is not None:
                     self._loop._model = self.model
             loop = self._prepare_loop_for_turn()
             workflow = report["workflow"]
@@ -715,17 +721,16 @@ class CadSession:
         return client.call(op, params, binding=binding)
 
     def save(self, path: str | Path | None = None) -> dict[str, Any]:
-        """Save the Target model and update only its recorded save path."""
+        """Save the Target model and record the path in the journal."""
         target_binding = self._require_target()
         output = self.default_save_path() if path is None else path
         if output is None or (isinstance(output, str) and not output.strip()):
             raise ProtocolError("invalid_save_path", "Provide a model save path")
         result = self.target.call("session_save", {"path": os.path.abspath(output)}, binding=target_binding)
-        self.saved_path = result["path"]
+        saved_path = result["path"]
         if self._journal is not None:
-            self._journal.set_meta(saved_path=self.saved_path)
-            self._journal.record("saved", f"Saved model: {Path(self.saved_path).name}", path=self.saved_path)
-        self._store.update_saved_path(self._session_id, self.saved_path)
+            self._journal.set_meta(saved_path=saved_path)
+            self._journal.record("saved", f"Saved model: {Path(saved_path).name}", path=saved_path)
         return result
 
     def close(self) -> dict[str, Any]:
@@ -772,6 +777,7 @@ class CadSession:
         return {
             "chat_active": self.chat_active,
             "session_id": self._session_id,
+            "config_path": self.config_path,
             "workflow": self.workflow,
             "session_dir": str(self.session_dir) if self.session_dir is not None else None,
             "target": self.target_binding.to_dict() if self.target_binding is not None else None,
@@ -779,7 +785,6 @@ class CadSession:
             "source_info": self.source_info,
             "warnings": self.warnings,
             "reference_images": self.reference_images,
-            "saved_path": self.saved_path,
             "usage": usage.to_dict(),
             "last_usage": last_usage.to_dict() if last_usage is not None else None,
         }

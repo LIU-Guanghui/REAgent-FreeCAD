@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any, Callable, NamedTuple, Sequence
 
 from REAgent.client.bridge import BridgeClient
-from REAgent.client.profiles import load_model_client
+from REAgent.client.profiles import ModelClient, load_model_client
 from REAgent.client.session import CadSession
 from REAgent.errors import CadError, ProtocolError, REAgentError
 from REAgent.protocol import SessionBinding
@@ -24,20 +24,51 @@ class RunReceipt(NamedTuple):
 def _attach_session(
     bridge_factory: Callable[[str], BridgeClient],
     *,
-    model_options: dict[str, Any] | None = None,
+    load_model: bool = False,
     require_source: bool = True,
     allow_source_offline: bool = False,
 ) -> CadSession:
-    model, config = (None, None) if model_options is None else load_model_client(**model_options)
-    sess = CadSession(
-        bridge_factory("target"), source=bridge_factory("source") if require_source else None,
-        model=model, agent_config=config,
-    )
+    sess = CadSession(bridge_factory("target"), source=bridge_factory("source") if require_source else None)
     sess.attach(require_source=require_source, allow_source_offline=allow_source_offline)
+    if load_model:
+        model, config = load_model_client(sess.config_path)
+        sess.update_model(model, config)
     return sess
 
 
-def _run_turn(sess: CadSession, prompt: str = "") -> RunReceipt:
+def cmd_open(
+    *,
+    config_path: str | Path | None = None,
+    bridge_factory: Callable[[str], BridgeClient] = BridgeClient,
+) -> dict[str, Any]:
+    """Start a pure chat and remember its model configuration path."""
+    return CadSession(bridge_factory("target")).start_chat(config_path=config_path)
+
+
+def cmd_task(
+    workflow: str,
+    *,
+    source_path: str | None = None,
+    images: Sequence[str] | None = None,
+    prompt: str = "",
+    session_dir: str | Path | None = None,
+    bridge_factory: Callable[[str], BridgeClient] = BridgeClient,
+) -> dict[str, Any]:
+    """Activate a reconstruction workflow in the current chat."""
+    sess = _attach_session(bridge_factory)
+    task = sess.start_task(
+        workflow, source_path=source_path, reference_images=images, user_prompt=prompt, session_dir=session_dir,
+    )
+    return {"task": task}
+
+
+def cmd_run(
+    *,
+    prompt: str = "",
+    bridge_factory: Callable[[str], BridgeClient] = BridgeClient,
+) -> RunReceipt:
+    """Run one chat or task turn with the session's model."""
+    sess = _attach_session(bridge_factory, load_model=True)
     res = sess.run(prompt)
     payload = {
         "status": res.status,
@@ -55,110 +86,37 @@ def _run_turn(sess: CadSession, prompt: str = "") -> RunReceipt:
     return RunReceipt(True, payload)
 
 
-def cmd_status(*, bridge_factory: Callable[[str], BridgeClient] = BridgeClient) -> dict[str, Any]:
-    """Read the active session and report the state of both hosts."""
-    target, source = bridge_factory("target"), bridge_factory("source")
-    hosts: dict[str, Any] = {}
-
-    def observe(client: BridgeClient) -> dict[str, Any]:
-        try:
-            ping = client.ping()
-        except (CadError, ProtocolError) as exc:
-            hosts[client.role] = {"online": False, "port": client.port, "error": exc.to_dict()}
-            raise
-        hosts[client.role] = {"online": True, **ping}
-        return ping
-
-    try:
-        session = CadSession(target, source=source).attach(allow_source_offline=True, ping=observe)
-    except CadError as exc:
-        if exc.code != "no_active_session":
-            raise
-        session = None
-    for client in (target, source):
-        if client.role not in hosts:
-            try:
-                observe(client)
-            except (CadError, ProtocolError):
-                pass
-    return {"hosts": hosts, "session": session}
-
-
-def cmd_open(
+def cmd_compact(
     *,
-    session_dir: str | Path | None = None,
     bridge_factory: Callable[[str], BridgeClient] = BridgeClient,
 ) -> dict[str, Any]:
-    """Start a pure chat and optionally remember its future task directory."""
-    return CadSession(bridge_factory("target")).start_chat(session_dir=session_dir)
-
-
-def cmd_task(
-    workflow: str,
-    *,
-    source_path: str | None = None,
-    images: Sequence[str] | None = None,
-    prompt: str = "",
-    run_after: bool = False,
-    session_dir: str | Path | None = None,
-    bridge_factory: Callable[[str], BridgeClient] = BridgeClient,
-    **model_options: Any,
-) -> RunReceipt:
-    """Activate a reconstruction workflow and optionally run its first turn."""
-    sess = _attach_session(bridge_factory, model_options=model_options if run_after else None)
-    task = sess.start_task(
-        workflow, source_path=source_path, reference_images=images, user_prompt=prompt, session_dir=session_dir,
-    )
-    if not run_after:
-        return RunReceipt(True, {"task": task})
-    run = _run_turn(sess)
-    return RunReceipt(run.ok, {"task": task, "run": run.result}, run.error)
-
-
-def cmd_run(
-    *,
-    prompt: str = "",
-    compact: bool = False,
-    bridge_factory: Callable[[str], BridgeClient] = BridgeClient,
-    **model_options: Any,
-) -> RunReceipt:
-    """Run a chat or task turn, or compact the active history."""
-    sess = _attach_session(bridge_factory, model_options=model_options)
-    if compact:
-        changed = sess.compact()
-        status = sess.status()
-        return RunReceipt(True, {
-            "status": "compacted",
-            "changed": changed,
-            "usage": status["usage"],
-            "session_dir": status["session_dir"],
-        })
-    return _run_turn(sess, prompt)
+    """Compact the active conversation with the session's model."""
+    sess = _attach_session(bridge_factory, load_model=True)
+    changed = sess.compact()
+    status = sess.status()
+    return {
+        "status": "compacted",
+        "changed": changed,
+        "usage": status["usage"],
+        "session_dir": status["session_dir"],
+    }
 
 
 def cmd_verify(
     *,
-    view: str | None = None,
-    out_dir: str | Path | None = None,
-    include_hlr: bool | None = None,
-    review: bool = False,
     prompt: str | None = None,
-    model: str | None = None,
-    profile: str | None = None,
-    max_steps: int | None = None,
     bridge_factory: Callable[[str], BridgeClient] = BridgeClient,
 ) -> dict[str, Any] | RunReceipt:
-    """Save verification evidence and optionally request a semantic review."""
-    sess = _attach_session(bridge_factory, require_source=True, allow_source_offline=True)
-    if not review:
-        return sess.verify(view=view, out_dir=out_dir, include_hlr=include_hlr)
+    """Save verification evidence, then review it if a model is configured."""
+    sess = _attach_session(bridge_factory, allow_source_offline=True)
 
-    report = sess.verify(
-        view=view, out_dir=out_dir, include_hlr=include_hlr, review=True, user_note=prompt or "",
-        model_factory=lambda: load_model_client(config_path=model, profile_name=profile, max_steps=max_steps)[0],
-    )
+    def load_review_model() -> ModelClient | None:
+        loaded = load_model_client(sess.config_path, allow_unconfigured=sess.config_path is None)
+        return loaded[0] if loaded is not None else None
+
+    report = sess.verify(review=True, user_note=prompt or "", model_factory=load_review_model)
     outcome = report["review"]
-    if outcome["status"] in ("error", "cancelled"):
+    if outcome is not None and outcome["status"] in ("error", "cancelled"):
         return RunReceipt(ok=False, result=report, error={
             "code": outcome.get("error_code") or "review_failed",
             "message": outcome.get("error") or "Verification review failed",
@@ -196,16 +154,10 @@ class _CloseTargetBridge(BridgeClient):
 def cmd_close(*, bridge_factory: Callable[[str], BridgeClient] = BridgeClient) -> dict[str, Any]:
     """Close only the active logical session and its own CAD bindings."""
     sess = CadSession(_CloseTargetBridge(bridge_factory("target")), source=bridge_factory("source"))
-    try:
-        sess.attach(closing=True)
-    except CadError as exc:
-        if exc.code != "no_active_session":
-            raise
-        return {"closed": {}, "already_closed": True}
-
+    sess.attach(closing=True)
     closed = sess.close()
     source_error = closed.pop("source_error", None)
-    result = {"closed": closed, "already_closed": False}
+    result = {"closed": closed}
     if source_error is not None:
         result["errors"] = {"source": source_error}
     return result

@@ -120,29 +120,13 @@ class BridgeClient:
         res["binding"] = SessionBinding.from_dict(res.get("binding"))
         return res
 
-    def attach_reference_images(
-        self,
-        binding: SessionBinding,
-        reference_images: Sequence[str],
-        *,
-        session_dir: str | None = None,
-    ) -> dict[str, Any]:
-        """Normalize and stage reference images into an already-open Target session."""
-        return self.call("session_attach_images", {
-            "reference_images": [os.path.abspath(p) for p in reference_images],
-            "session_dir": os.path.abspath(session_dir) if session_dir is not None else None,
-        }, binding=binding)
-
     def close_session(self, binding: SessionBinding) -> dict[str, Any]:
         """Release host binding without closing the user's open document."""
         return self.call("session_close", binding=binding)
 
-    def host_stop(self, instance_id: str, *, quit_app: bool = False, cleanup_temp_docs: bool = True) -> dict[str, Any]:
+    def host_stop(self, instance_id: str, *, quit_app: bool = False) -> dict[str, Any]:
         """Request clean shutdown of the host bridge (and optional managed GUI)."""
-        return self.request(
-            "host_stop",
-            {"instance_id": instance_id, "quit": quit_app, "cleanup_temp_docs": cleanup_temp_docs},
-        )
+        return self.request("host_stop", {"instance_id": instance_id, "quit": quit_app})
 
     def call(
         self,

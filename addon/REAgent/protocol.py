@@ -21,7 +21,6 @@ SOURCE_ALLOWED_OPS = frozenset({"ping", "session_open", "session_render", "sessi
 TARGET_ALLOWED_OPS = frozenset({
     "ping",
     "session_open",
-    "session_attach_images",
     "session_render",
     "session_save",
     "session_close",

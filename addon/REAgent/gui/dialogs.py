@@ -1,4 +1,4 @@
-"""Task launcher, image viewer, journal timeline, and status dialogs."""
+"""Task launcher, image viewer, and journal timeline dialogs."""
 
 from __future__ import annotations
 
@@ -398,20 +398,3 @@ class JournalDialog(QtWidgets.QDialog):
         if error is not None:
             summary = f"Failed to load journal ({self._log_path}):\n{error}"
         self._summary.setPlainText(summary)
-
-
-class StatusDialog(QtWidgets.QDialog):
-    """Show the current session status."""
-
-    def __init__(self, parent: Any, summary: str) -> None:
-        super().__init__(parent)
-        self.setWindowTitle("Status")
-        self.resize(560, 360)
-        layout = QtWidgets.QVBoxLayout(self)
-        box = QtWidgets.QPlainTextEdit()
-        box.setReadOnly(True)
-        box.setPlainText(summary)
-        layout.addWidget(box, 1)
-        close_btn = QtWidgets.QPushButton("Close")
-        close_btn.clicked.connect(self.close)
-        layout.addWidget(close_btn)

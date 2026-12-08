@@ -8,18 +8,18 @@ from threading import Event
 from typing import Any, Callable
 
 from REAgent.client.bridge import BridgeClient
-from REAgent.client.profiles import ModelProfile, build_profile_client, default_models_path, resolve_provider
+from REAgent.client.profiles import ModelProfile, build_profile_client, default_models_path
 from REAgent.client.prompts import WORKFLOWS
 from REAgent.client.session import AgentEvent, AgentResult, CadSession
 from REAgent.errors import REAgentError
 from REAgent.gui import QtCore, QtWidgets
-from REAgent.gui.dialogs import ImageViewerDialog, JournalDialog, StatusDialog, TaskDialog
+from REAgent.gui.dialogs import ImageViewerDialog, JournalDialog, TaskDialog
 from REAgent.gui.settings import KeyMap, SettingsDialog, read_settings_profiles
 from REAgent.gui.transcript import TranscriptWidget
 from REAgent.gui.worker import SessionWorker
 from REAgent.protocol import DEFAULT_MODEL_EXT
 
-SLASH_COMMANDS: tuple[str, ...] = ("stp2cad", "stl2cad", "drawing2cad", "image2cad", "text2cad", "verify", "compact", "status")
+SLASH_COMMANDS: tuple[str, ...] = ("stp2cad", "stl2cad", "drawing2cad", "image2cad", "text2cad", "verify", "compact")
 
 
 def _format_tokens(count: int) -> str:
@@ -92,7 +92,6 @@ class TargetPanel(QtWidgets.QDockWidget):
         self._worker.event_received.connect(self._on_worker_event)
         self._worker.finished.connect(self._on_worker_finished)
 
-        self._active_profile: ModelProfile | None = None
         self._active_keys: KeyMap = {}
         self._closing = False
         self._shutdown_close_target = True
@@ -214,7 +213,6 @@ class TargetPanel(QtWidgets.QDockWidget):
         return True
 
     def _show_profile(self, profile: ModelProfile) -> None:
-        self._active_profile = profile
         self.profile_label.setText(f"{profile.name} ({profile.model})")
 
     def _load_saved_profile(self) -> None:
@@ -237,7 +235,7 @@ class TargetPanel(QtWidgets.QDockWidget):
             return st["chat_active"]
         if cmd in WORKFLOWS:
             return st["chat_active"] and st["workflow"] is None
-        return cmd == "status"
+        return False
 
     def _sync_controls(self) -> None:
         st = self._view_status
@@ -258,7 +256,7 @@ class TargetPanel(QtWidgets.QDockWidget):
         self.input.setPlaceholderText(
             "Type a message or /command (e.g. /stp2cad)"
             if chat_active
-            else "Click 'New chat' to start a conversation (or type /status)"
+            else "Click 'New chat' to start a conversation"
         )
 
         if self._closing:
@@ -322,8 +320,7 @@ class TargetPanel(QtWidgets.QDockWidget):
     def _update_send_state(self) -> None:
         raw = self.input.toPlainText().strip()
         self.send_btn.setEnabled(
-            not self.busy and not self._closing and bool(raw)
-            and (self._view_status["chat_active"] or raw.split(maxsplit=1)[0].lower() == "/status")
+            not self.busy and not self._closing and self._view_status["chat_active"] and bool(raw)
         )
 
     def _on_input_changed(self) -> None:
@@ -394,8 +391,6 @@ class TargetPanel(QtWidgets.QDockWidget):
                 self.compact_session()
             else:
                 self.transcript.append_message("error", "Click 'New chat' before running /compact.")
-        elif cmd == "status":
-            self.open_status()
         else:
             self.transcript.append_message("error", f"Unknown command '/{cmd}'")
 
@@ -518,28 +513,6 @@ class TargetPanel(QtWidgets.QDockWidget):
     def open_journal(self) -> None:
         if self._view_status["workflow"] is not None:
             JournalDialog(self, Path(self._view_status["session_dir"]) / "journal.json").exec()
-
-    def open_status(self) -> None:
-        st = self._view_status
-        profile = self._active_profile
-        if profile is not None:
-            provider = resolve_provider(profile.provider)
-            model = f"{profile.name} ({provider.name}/{profile.model})"
-        else:
-            model = "(not set)"
-        workflow = st["workflow"] or ("chat" if st["chat_active"] else "(none)")
-        lines = [
-            f"State: {self.status_label.text()}",
-            f"Model: {model}",
-            f"Workflow: {workflow}",
-            f"Session folder: {st['session_dir'] or '(not started)'}",
-            f"Target: {st['target']['document'] if st['target'] else '(unbound)'}",
-            f"Source: {st['source']['document'] if st['source'] else '(unbound)'}",
-            f"Saved FCStd: {st['saved_path'] or '(unsaved)'}",
-            f"Images: {len(self._cached_images)}",
-            f"Context: {self.context_percent.text()} ({self.context_count.text()})",
-        ]
-        StatusDialog(self, "\n".join(lines)).exec()
 
     def _close_image_viewer(self) -> None:
         if self._image_dlg is not None:

@@ -175,19 +175,6 @@ def _source_path_and_extension(raw_path: Any) -> tuple[str, str]:
     return source_path, ext
 
 
-def attach_reference_images(session: SessionState, params: dict[str, Any]) -> dict[str, Any]:
-    """Normalize and stage reference images into an already-open Target session."""
-    ref_paths = _validate_reference_paths(params.get("reference_images"))
-    if not ref_paths:
-        raise ProtocolError("invalid_reference_images", "session_attach_images requires at least one reference image")
-    session_dir = params.get("session_dir")
-    if session_dir is None:
-        session_dir = session.binding.session_dir
-    elif not isinstance(session_dir, str):
-        raise ProtocolError("invalid_session_dir", "session_dir must be a string or null")
-    return {"reference_images": _normalize_reference_paths(ref_paths, _reference_output_dir(session_dir))}
-
-
 def open_session(
     role: str,
     instance_id: str,

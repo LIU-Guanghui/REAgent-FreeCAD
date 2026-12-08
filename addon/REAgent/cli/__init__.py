@@ -1,1 +1,1 @@
-"""Pure-stdlib CLI package exposing the 10-command surface over client sessions."""
+"""Ten CLI commands, including context compaction, backed by shared client sessions."""

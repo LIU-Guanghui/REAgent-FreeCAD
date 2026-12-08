@@ -18,6 +18,8 @@ from REAgent.client.bridge import BridgeClient
 from REAgent.errors import CadError, ConfigError, ProtocolError
 from REAgent.protocol import HOST
 
+_LAUNCH_TIMEOUT = 90.0
+_STOP_TIMEOUT = 45.0
 _EMPTY_USER_CFG = (
     '<?xml version="1.0" encoding="utf-8" standalone="no" ?>\n'
     '<FCParameters>\n'
@@ -153,22 +155,14 @@ def launch_instances(
     *,
     role: str = "both",
     freecad_exe: str | Path | None = None,
-    user_cfg: str | Path | None = None,
-    timeout: float = 60.0,
-    reuse: bool = True,
     bridge_factory: Callable[[str], BridgeClient] = BridgeClient,
     port_open_fn: Callable[[int], bool] = is_port_open,
     popen_fn: Callable[..., subprocess.Popen[bytes]] = subprocess.Popen,
 ) -> dict[str, Any]:
-    """Launch missing roles or reuse idle instances with matching settings."""
+    """Launch missing roles or reuse idle instances."""
     if role not in ("both", "target", "source"):
         raise ProtocolError("invalid_role", f"launch role must be 'both', 'target', or 'source', got {role!r}")
     roles = ("target", "source") if role == "both" else (role,)
-    target_cfg = None
-    if "target" in roles and user_cfg is not None:
-        target_cfg = Path(user_cfg).resolve()
-        if not target_cfg.is_file():
-            raise ConfigError("user_cfg_not_found", f"user_cfg file was not found: {target_cfg}")
 
     ready: dict[str, dict[str, Any]] = {}
     missing: dict[str, BridgeClient] = {}
@@ -177,38 +171,29 @@ def launch_instances(
         if not port_open_fn(client.port):
             missing[name] = client
             continue
-        if not reuse:
-            raise CadError("port_in_use", f"Bridge port {client.port} for '{name}' is already bound")
         ping = _ping_host(client, name, idle=True)
-        if name == "target" and target_cfg is not None:
-            existing = ping.get("user_cfg_source")
-            if not existing or Path(existing).resolve() != target_cfg:
-                raise ConfigError("user_cfg_mismatch", f"Existing Target user_cfg {existing!r} != {str(target_cfg)!r}")
         ready[name] = {**ping, "reused": True, "spawned_by_cli": False}
 
     spawned: dict[Path, subprocess.Popen[bytes] | None] = {}
     try:
         if missing:
             exe = resolve_freecad_exe(freecad_exe)
-            if "target" in missing and target_cfg is None:
-                target_cfg = default_user_cfg_path(exe)
+            target_cfg = default_user_cfg_path(exe) if "target" in missing else None
             processes: dict[str, subprocess.Popen[bytes]] = {}
             for name in missing:
                 temp_dir = Path(tempfile.mkdtemp(prefix=f"reagent_{name}_"))
                 spawned[temp_dir] = None
-                config = target_cfg if name == "target" else None
-                cfg_path = _prepare_temp_user_cfg(config, temp_dir)
+                cfg_path = _prepare_temp_user_cfg(target_cfg if name == "target" else None, temp_dir)
                 env = {
                     **os.environ,
                     "REAGENT_BOOTSTRAP_ROLE": name,
                     "REAGENT_CLI_MANAGED": "1",
-                    "REAGENT_USER_CFG_SOURCE": str(config.resolve()) if config is not None else "",
                 }
                 proc = popen_fn([str(exe), "--user-cfg", str(cfg_path)], env=env)
                 spawned[temp_dir] = proc
                 processes[name] = proc
 
-            deadline = time.monotonic() + max(1.0, timeout)
+            deadline = time.monotonic() + _LAUNCH_TIMEOUT
             while missing:
                 for name, client in tuple(missing.items()):
                     proc = processes[name]
@@ -227,7 +212,7 @@ def launch_instances(
                 if missing:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
-                        raise CadError("startup_timeout", f"Timed out waiting {timeout}s for FreeCAD roles {sorted(missing)}")
+                        raise CadError("startup_timeout", f"Timed out waiting {_LAUNCH_TIMEOUT}s for FreeCAD roles {sorted(missing)}")
                     time.sleep(min(0.2, remaining))
 
         if role == "both" and ready["source"]["process_id"] == ready["target"]["process_id"]:
@@ -244,8 +229,6 @@ def stop_instances(
     *,
     role: str = "both",
     quit_app: bool = False,
-    timeout: float = 30.0,
-    cleanup_temp_docs: bool = True,
     bridge_factory: Callable[[str], BridgeClient] = BridgeClient,
     port_open_fn: Callable[[int], bool] = is_port_open,
 ) -> dict[str, Any]:
@@ -263,18 +246,17 @@ def stop_instances(
             raise CadError("unmanaged_quit_refused", f"{name.title()} FreeCAD window (pid={ping['process_id']}) was not launched by REAgent CLI")
         online[name] = (client, ping)
 
-    wait_seconds = max(1.0, timeout)
     results: dict[str, Any] = {}
     for name in roles:
         if name not in online:
             results[name] = {"status": "not_running"}
             continue
         client, ping = online[name]
-        client.host_stop(ping["instance_id"], quit_app=quit_app, cleanup_temp_docs=cleanup_temp_docs)
-        if not _wait_until(lambda: not port_open_fn(client.port), wait_seconds):
+        client.host_stop(ping["instance_id"], quit_app=quit_app)
+        if not _wait_until(lambda: not port_open_fn(client.port), _STOP_TIMEOUT):
             raise CadError("stop_timeout", f"{name.title()} bridge port {client.port} stayed open after host_stop")
-        if quit_app and not _wait_process_exit(ping["process_id"], wait_seconds):
-            raise CadError("quit_timeout", f"{name.title()} FreeCAD process pid={ping['process_id']} did not exit within {timeout}s")
+        if quit_app and not _wait_process_exit(ping["process_id"], _STOP_TIMEOUT):
+            raise CadError("quit_timeout", f"{name.title()} FreeCAD process pid={ping['process_id']} did not exit within {_STOP_TIMEOUT}s")
         results[name] = {"status": "stopped", "process_exited": True if quit_app else None}
 
     return {"session_released": True, "quit_requested": quit_app, "roles": results}

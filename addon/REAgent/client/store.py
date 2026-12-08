@@ -2,15 +2,14 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
 import json
 from pathlib import Path
 import shutil
 import tempfile
 from typing import Any, Sequence
 
-from REAgent.errors import CadError
-from REAgent.model.contracts import Attachment, Message, Usage
+from REAgent.errors import CadError, ModelError
+from REAgent.model.contracts import Message, Usage
 from REAgent.protocol import SessionBinding
 
 
@@ -39,24 +38,6 @@ def _read_json(path: Path) -> dict[str, Any] | None:
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-
-
-def _deserialize_attachment(raw: Any) -> Attachment:
-    if isinstance(raw, dict) and isinstance(raw.get("path"), str) and "data" not in raw:
-        path = Path(raw["path"])
-        try:
-            data = path.read_bytes()
-        except FileNotFoundError:
-            raise CadError("missing_reference_image", f"Persisted pinned reference image missing: {path}") from None
-        return Attachment(data, raw.get("media_type", "image/png"), raw.get("label", ""), raw.get("pinned", True))
-    return Attachment.from_dict(raw)
-
-
-def _deserialize_message(raw: Any) -> Message:
-    if not isinstance(raw, dict) or not isinstance(raw.get("attachments"), list):
-        raise CadError("invalid_cli_state", "Stored message requires an 'attachments' list")
-    message = Message.from_dict({**raw, "attachments": []})
-    return replace(message, attachments=tuple(_deserialize_attachment(item) for item in raw["attachments"]))
 
 
 class CliStateStore:
@@ -90,11 +71,6 @@ class CliStateStore:
         directory = self.dir_for(session_id)
         return _read_json(directory / "session.json") if directory is not None else None
 
-    def update_saved_path(self, session_id: str | None, path: str) -> None:
-        if (data := self.load_session(session_id)) is not None:
-            data["saved_path"] = path
-            self.persist_session(session_id, data)
-
     def persist_conversation(self, session_id: str | None, messages: Sequence[Message], usage: Usage) -> None:
         if (directory := self.dir_for(session_id)) is not None:
             _write_json(directory / "conversation.json", {
@@ -111,8 +87,12 @@ class CliStateStore:
         messages = data.get("messages")
         if not isinstance(messages, list):
             raise CadError("invalid_cli_state", "Stored conversation requires a 'messages' list")
+        try:
+            restored = [Message.from_dict(item) for item in messages]
+        except ModelError as exc:
+            raise CadError("invalid_cli_state", str(exc)) from None
         usage = data.get("usage")
-        return [_deserialize_message(item) for item in messages], Usage.from_dict(usage) if isinstance(usage, dict) else None
+        return restored, Usage.from_dict(usage) if isinstance(usage, dict) else None
 
     def cleanup(self, session_id: str | None) -> None:
         """Remove the closed session and its active marker."""

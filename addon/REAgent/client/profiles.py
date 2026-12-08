@@ -148,31 +148,13 @@ def normalized_binding(provider: str, *, base_url: str = "", protocol: str = "")
     return proto, endpoint
 
 
-def same_endpoint_binding(
-    left_provider: str,
-    left_base_url: str,
-    left_protocol: str,
-    right_provider: str,
-    right_base_url: str,
-    right_protocol: str,
-) -> bool:
-    """Compare two real endpoint bindings."""
-    try:
-        return normalized_binding(left_provider, base_url=left_base_url, protocol=left_protocol) == normalized_binding(
-            right_provider, base_url=right_base_url, protocol=right_protocol
-        )
-    except ConfigError:
-        return False
-
-
 def _parse_profiles(data: Any) -> tuple[dict[str, ModelProfile], str]:
     if not isinstance(data, dict):
         raise ConfigError("invalid_profiles", "Stored model profiles must decode to a JSON object")
-    items = data.get("profiles", [])
-    if not isinstance(items, list):
-        raise ConfigError("invalid_profiles", "Stored model profiles must be a list")
+    if "profiles" not in data or not isinstance(data["profiles"], list):
+        raise ConfigError("invalid_profiles", "Model config must contain a 'profiles' list")
     profiles: dict[str, ModelProfile] = {}
-    for row in items:
+    for row in data["profiles"]:
         profile = ModelProfile.from_dict(row)
         if profile.name in profiles:
             raise ConfigError("invalid_profiles", f"Duplicate profile name {profile.name!r}")
@@ -183,8 +165,10 @@ def _parse_profiles(data: Any) -> tuple[dict[str, ModelProfile], str]:
 
 def read_profiles(raw: str) -> tuple[dict[str, ModelProfile], str]:
     """Parse the named profiles and selected profile from models.json text."""
+    if not raw.strip():
+        return {}, ""
     try:
-        data = json.loads(raw) if raw.strip() else {}
+        data = json.loads(raw)
     except json.JSONDecodeError as exc:
         raise ConfigError("invalid_profiles", f"Stored model profiles JSON is invalid: {exc}") from None
     return _parse_profiles(data)
@@ -261,102 +245,27 @@ def build_profile_client(
     return create_client(model_cfg), AgentConfig(max_steps=profile.max_steps, context_window=profile.context_window)
 
 
-def _read_cli_config(path: Path, *, required: bool) -> dict[str, Any]:
+def load_model_client(
+    config_path: str | Path | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+    allow_unconfigured: bool = False,
+) -> tuple[ModelClient, AgentConfig] | None:
+    """Load the selected profile from an explicit or default models.json file."""
+    path = default_models_path(env) if config_path is None else Path(config_path).expanduser()
+    optional = allow_unconfigured and config_path is None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError as exc:
-        if not required:
-            return {}
-        raise ConfigError("invalid_model_config", f"Model config file was not found: {path}") from exc
+        if optional:
+            return None
+        code = "missing_model_config" if config_path is None else "invalid_model_config"
+        raise ConfigError(code, f"Model config file was not found: {path}") from exc
     except (OSError, ValueError) as exc:
         raise ConfigError("invalid_model_config", f"Failed to read {path}: {exc}") from None
-    if not isinstance(data, dict):
-        raise ConfigError("invalid_model_config", f"Model config must decode to a JSON object: {path}")
-    return data
-
-
-def load_model_client(
-    *,
-    config_path: str | Path | None = None,
-    profile_name: str | None = None,
-    provider: str | None = None,
-    model: str | None = None,
-    base_url: str | None = None,
-    protocol: str | None = None,
-    api_key: str = "",
-    max_steps: int | None = None,
-    env: Mapping[str, str] | None = None,
-) -> tuple[ModelClient, AgentConfig]:
-    """Load a named profile or an explicit single-model file, then apply CLI overrides."""
-    path = None
-    data: dict[str, Any] = {}
-    if config_path is not None:
-        path = Path(config_path).expanduser()
-        data = _read_cli_config(path, required=True)
-    elif profile_name is not None or (provider is None and model is None):
-        path = default_models_path(env)
-        data = _read_cli_config(path, required=profile_name is not None)
-
-    named = "profiles" in data
-    if named:
-        profiles, selected = _parse_profiles(data)
-        if not profiles:
-            raise ConfigError("missing_model_config", f"No profiles found in {path}")
-        chosen = profile_name if profile_name is not None else selected
-        if chosen not in profiles:
-            raise ConfigError("unknown_profile", f"Profile {chosen!r} not found in {path}")
-        original = profiles[chosen]
-        stored_key = ""
-    else:
-        if profile_name is not None:
-            raise ConfigError("unknown_profile", f"Profile {profile_name!r} not found in {path}")
-        if config_path is None and data:
-            raise ConfigError("invalid_model_config", "Use --model to select a single-model configuration file")
-        original = ModelProfile(
-            name="",
-            provider=str(data.get("provider") or "").strip(),
-            model=str(data.get("model") or "").strip(),
-            base_url=str(data.get("base_url") or "").strip(),
-            protocol=str(data.get("protocol") or "").strip(),
-            encrypted_key=str(data.get("encrypted_key") or "").strip(),
-        )
-        stored_key = str(data.get("api_key") or "").strip()
-
-    final_provider = provider.strip() if provider is not None else original.provider
-    final_model = model.strip() if model is not None else original.model
-    if not final_provider or not final_model:
-        raise ConfigError("missing_model_config", "Model configuration requires provider and model")
-    final_base = base_url.strip() if base_url is not None else original.base_url
-    final_protocol = original.protocol
-    if protocol is not None:
-        final_protocol = protocol
-    elif provider is not None and named and original.provider != "custom":
-        final_protocol = ""
-    if max_steps is not None and max_steps <= 0:
-        raise ConfigError("invalid_model_config", "max_steps must be a positive integer")
-    keep_binding = (named and provider is None and base_url is None and protocol is None) or (
-        bool(original.provider) and same_endpoint_binding(
-            original.provider, original.base_url, original.protocol, final_provider, final_base, final_protocol,
-        )
-    )
-    if named:
-        options = {
-            "max_steps": original.max_steps if max_steps is None else max_steps,
-            "extra_headers": original.extra_headers if keep_binding else None,
-        }
-    else:
-        options = _parse_options({
-            **data,
-            "max_steps": data.get("max_steps") if max_steps is None else max_steps,
-            "extra_headers": data.get("extra_headers") if keep_binding else None,
-        })
-    profile = replace(
-        original,
-        provider=final_provider,
-        model=final_model,
-        base_url=final_base,
-        protocol=final_protocol,
-        encrypted_key=original.encrypted_key if keep_binding else "",
-        **options,
-    )
-    return build_profile_client(profile, api_key=api_key.strip() or (stored_key if keep_binding else ""), env=env)
+    profiles, selected = _parse_profiles(data)
+    if not profiles:
+        if optional:
+            return None
+        raise ConfigError("missing_model_config", f"No profiles found in {path}")
+    return build_profile_client(profiles[selected], env=env)

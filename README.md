@@ -49,9 +49,7 @@ After installation, `<FreeCAD installation directory>/Mod/REAgent/InitGui.py` sh
 
 ## CLI example
 
-**REAgent** provides a 10-command CLI (`python -m REAgent`): `launch`, `stop`, `status`, `open`, `task`, `run`, `verify`, `save`, `close`, and `call`.
-
-After saving a model profile in `~/.reagent/models.json`, run the script below (adjust `freecad_dir` if needed). It launches an isolated Target FreeCAD instance, opens a session, creates a 10 mm cube via `text2cad`, saves it as `.FCStd`, releases the binding, and closes the CLI-managed instance:
+**REAgent** provides a 10-command CLI (`python -m REAgent`) with `launch`, `stop`, `open`, `task`, `run`, `compact`, `verify`, `save`, `close`, and `call`. Run `python -m REAgent <command> --help` for options. Edit the model configuration file and adjust `freecad_dir` to match your FreeCAD installation. This example launches a Target window and creates a solid 10 mm cube.
 
 ```python
 import json
@@ -65,28 +63,25 @@ cli_command = [str(freecad_dir / "bin" / "python.exe"), "-m", "REAgent"]
 cli_env = {**os.environ, "PYTHONPATH": str(freecad_dir / "Mod")}
 
 def run_cli(*args):
-    output = subprocess.check_output([*cli_command, *args], env=cli_env)
-    payload = json.loads(output)
-    if not payload.get("ok"):
-        raise RuntimeError(payload.get("error"))
+    completed = subprocess.run(
+        [*cli_command, *args],
+        env=cli_env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    payload = json.loads(completed.stdout)
     return payload["result"]
 
-session_dir = Path(tempfile.mkdtemp(prefix="reagent-box-"))
+
+task_dir = tempfile.mkdtemp(prefix="reagent-box-")
 run_cli("launch", "--role", "target", "--freecad-exe", str(freecad_dir / "bin" / "FreeCAD.exe"))
-try:
-    run_cli("open", "--session-dir", str(session_dir))
-    run_cli(
-        "task", "text2cad",
-        "--session-dir", str(session_dir),
-        "--prompt", "Create a solid 10 mm x 10 mm x 10 mm box at the origin.",
-        "--run",
-    )
-    print(run_cli("verify")["status"])
-    saved = run_cli("save")
-    print(saved["path"])
-finally:
-    run_cli("close")
-    run_cli("stop", "--role", "target", "--quit")
+run_cli("open")
+run_cli("task", "text2cad", "--out-dir", task_dir, "--prompt", "Create a solid 10 mm cube at the origin.",)
+run_cli("run")
+run_cli("save")["path"]
+run_cli("close")
+run_cli("stop", "--role", "target", "--quit")
 ```
 
 ## License

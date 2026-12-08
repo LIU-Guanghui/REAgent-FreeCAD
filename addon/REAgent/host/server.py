@@ -23,7 +23,7 @@ from REAgent.host.primitives import (
 )
 from REAgent.host.render import cad_render
 from REAgent.host.verify import cad_verify
-from REAgent.host.workspace import attach_reference_images, open_session, save_session
+from REAgent.host.workspace import open_session, save_session
 from REAgent.protocol import (
     HOST,
     LONG_BRIDGE_OPS,
@@ -172,7 +172,6 @@ class BridgeServer:
             "process_id": os.getpid(),
             "cli_managed": os.environ.get("REAGENT_CLI_MANAGED") == "1",
             "addon_path": os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-            "user_cfg_source": os.environ.get("REAGENT_USER_CFG_SOURCE") or None,
             "host": HOST,
             "port": self.port,
             "binding": binding,
@@ -208,15 +207,14 @@ class BridgeServer:
             if params.get("instance_id") != self.instance_id:
                 raise CadError("instance_changed", "host_stop instance_id does not match this host", details={"current_instance_id": self.instance_id})
             quit_app = params.get("quit", False)
-            cleanup = params.get("cleanup_temp_docs", True)
-            if not isinstance(quit_app, bool) or not isinstance(cleanup, bool):
-                raise ProtocolError("invalid_request", "host_stop 'quit' and 'cleanup_temp_docs' must be booleans")
+            if not isinstance(quit_app, bool):
+                raise ProtocolError("invalid_request", "host_stop 'quit' must be a boolean")
             if quit_app and os.environ.get("REAGENT_CLI_MANAGED") != "1":
                 raise CadError("unmanaged_quit_refused", "Cannot quit a FreeCAD window that was not launched by REAgent CLI")
             self._stopping = True
             with self._state_lock:
                 self._session = None
-            opened_docs = tuple(self._opened_docs) if quit_app and cleanup else ()
+            opened_docs = tuple(self._opened_docs) if quit_app else ()
             deferred.append((quit_app, opened_docs))
             return {"stopping": True, "role": self.role, "instance_id": self.instance_id}
         if op == "session_open":
@@ -241,8 +239,6 @@ class BridgeServer:
         with active_document(session.document, self._app):
             if op == "session_save":
                 return save_session(session, args, gui=self._gui)
-            if op == "session_attach_images":
-                return attach_reference_images(session, args)
             if op == "session_render":
                 frame_box = args.pop("frame_box", None)
                 if args.get("mode", "four_view") not in ("single", "four_view"):
