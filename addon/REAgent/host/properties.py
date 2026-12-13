@@ -310,13 +310,63 @@ def _edge_summary(index: int, edge: Any) -> dict[str, Any]:
     return row
 
 
+def _facet_page(
+    obj: Any, *, offset: int, stop: int | None, region: tuple[tuple[float, ...], tuple[float, ...]] | None,
+) -> tuple[int, list[dict[str, Any]]]:
+    mesh = getattr(obj, "Mesh", None)
+    if mesh is None:
+        raise CadError("invalid_mesh_target", f"Object {obj.Name!r} has no mesh facets")
+    points, facets = mesh.Topology
+    if region is None:
+        return len(facets), [
+            {"index": i + 1, "points": [_vec(points[j]) for j in facets[i]]}
+            for i in range(len(facets))[offset:stop]
+        ]
+
+    (lo0, lo1, lo2), (hi0, hi1, hi2) = region
+    total, items = 0, []
+    for index, (a, b, c) in enumerate(facets, 1):
+        pa, pb, pc = points[a], points[b], points[c]
+        va = pa.x, pa.y, pa.z
+        vb = pb.x, pb.y, pb.z
+        vc = pc.x, pc.y, pc.z
+        if (
+            max(va[0], vb[0], vc[0]) >= lo0 and min(va[0], vb[0], vc[0]) <= hi0
+            and max(va[1], vb[1], vc[1]) >= lo1 and min(va[1], vb[1], vc[1]) <= hi1
+            and max(va[2], vb[2], vc[2]) >= lo2 and min(va[2], vb[2], vc[2]) <= hi2
+        ):
+            if total >= offset and (stop is None or total < stop):
+                items.append({"index": index, "points": [_vec(pa), _vec(pb), _vec(pc)]})
+            total += 1
+    return total, items
+
+
 def list_geometry_page(
     obj: Any, kind: str, *, offset: int, limit: int | None,
+    region: tuple[tuple[float, ...], tuple[float, ...]] | None = None,
 ) -> tuple[int, list[dict[str, Any]]]:
-    """Slice 1-based Face or Edge handles before building their summaries."""
+    """Page geometry matches while preserving original 1-based numbering."""
+    stop = None if limit is None else offset + max(0, limit)
+    if kind == "facets":
+        return _facet_page(obj, offset=offset, stop=stop, region=region)
+
     shape = getattr(obj, "Shape", None)
     if shape is None or shape.isNull():
         return 0, []
     seq, summarize = (shape.Faces, _face_summary) if kind == "faces" else (shape.Edges, _edge_summary)
-    stop = None if limit is None else offset + max(0, limit)
-    return len(seq), [summarize(i, item) for i, item in enumerate(seq[offset:stop], offset + 1)]
+    if region is None:
+        return len(seq), [summarize(i, item) for i, item in enumerate(seq[offset:stop], offset + 1)]
+
+    lo, hi = region
+    total, items = 0, []
+    for index, item in enumerate(seq, 1):
+        bb = item.BoundBox
+        if (
+            bb.XMax >= lo[0] and bb.XMin <= hi[0]
+            and bb.YMax >= lo[1] and bb.YMin <= hi[1]
+            and bb.ZMax >= lo[2] and bb.ZMin <= hi[2]
+        ):
+            if total >= offset and (stop is None or total < stop):
+                items.append(summarize(index, item))
+            total += 1
+    return total, items

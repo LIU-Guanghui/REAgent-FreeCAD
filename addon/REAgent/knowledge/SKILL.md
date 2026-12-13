@@ -21,7 +21,7 @@ Build editable, parametric FreeCAD 1.1 PartDesign feature trees cleanly in the a
 
 | Primitive | Role |
 | --- | --- |
-| `cad_inspect` | Inspect objects, writable properties, sketch constraints, topology, and bounds. Omit `object_name` for the document tree and overall bounds |
+| `cad_inspect` | Inspect objects, writable properties, sketch constraints, bounds, or paginated topology and read-only mesh facets (optionally narrowed to a local region). Omit `object_name` for the document tree and overall bounds |
 | `cad_render` | Render `single`, `four_view`, Source/Target `paired`, or `hlr` (orthographic three-view drawing with visible solid lines and hidden dashed lines) |
 | `cad_create` | Create a native object or feature and set its properties in one transaction |
 | `cad_modify` | Update an existing object's writable properties in place in one transaction |

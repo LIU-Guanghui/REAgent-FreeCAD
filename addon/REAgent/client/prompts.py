@@ -10,6 +10,10 @@ from REAgent.errors import ConfigError
 
 DEFAULT_KNOWLEDGE_DIR = Path(__file__).resolve().parents[1] / "knowledge"
 WORKFLOWS = frozenset({"stp2cad", "stl2cad", "drawing2cad", "image2cad", "text2cad"})
+_REVISION_GUIDANCE = (
+    "Apply explicit corrections only where requirements conflict, preserve constraints across questions, "
+    "and flag or clarify consequential omissions or truncation."
+)
 _COMMON_REFS: tuple[str, ...] = (
     "property.md",
     "topology.md",
@@ -22,11 +26,26 @@ _COMMON_REFS: tuple[str, ...] = (
     "features/boolean.md",
 )
 _VERIFY_REVIEW_FOCUS = {
-    "stp2cad": "Use the MISSING/EXTRA coordinates and paired views to identify likely feature defects and propose the smallest repair steps.",
-    "stl2cad": "Use the deviation hotspots and paired views to distinguish true feature defects from chordal approximation of the mesh.",
-    "drawing2cad": "Compare the DXF top view with Target HLR and orthographic views (four views by default). Check DIMENSION overrides and flag sizes that need confirmation.",
-    "image2cad": "Compare silhouette and proportions against every reference image. Flag assumptions about occluded or unseen regions.",
-    "text2cad": "Make a checklist covering the original requirements and later revisions, with a PASS, FAIL, or NEEDS_REVIEW and supporting evidence for each item.",
+    "stp2cad": (
+        "Even with near-perfect IoU, check MISSING/EXTRA bounds and paired views against intentional revisions. "
+        "Each residual list is filtered by volume threshold and shows at most 5 regions. "
+        "An empty list with positive residual volume still indicates a deviation."
+    ),
+    "stl2cad": (
+        "Use hotspot direction, mesh watertightness and paired views to distinguish mesh discretization "
+        "from structural defects."
+    ),
+    "drawing2cad": (
+        "Compare the DXF top view with Target HLR and orthographic views. Check DIMENSION overrides "
+        "and identify which checks are affected when HLR is unavailable."
+    ),
+    "image2cad": (
+        "Use only the attached reference images for visual comparison. Separate visible silhouette and proportions "
+        "from explicit dimensions and assumptions about occluded regions."
+    ),
+    "text2cad": (
+        "List each internal relationship the global bounding box cannot establish for confirmation."
+    ),
 }
 
 
@@ -55,6 +74,32 @@ def build_system_prompt(*, include_references: bool = False) -> str:
     return "\n\n".join(sections)
 
 
+def format_task_revisions(revisions: Sequence[str], *, max_chars: int = 2400) -> str:
+    """Keep a chronological suffix of complete follow-ups within the prompt budget."""
+    lines = [f"- {clean}" for entry in revisions if (clean := entry.strip())]
+    if not lines:
+        return ""
+    rendered = "\n".join(lines)
+    if len(rendered) <= max_chars:
+        return rendered
+
+    omitted = "[Earlier user follow-ups omitted]\n" if len(lines) > 1 else ""
+    remaining = max_chars - len(omitted)
+    latest = lines[-1]
+    if len(latest) > remaining:
+        marker = "\n... [truncated] ...\n"
+        keep = remaining - len(marker)
+        head = keep // 2
+        return omitted + latest[:head] + marker + latest[head - keep:]
+
+    start = len(lines) - 1
+    remaining -= len(latest)
+    while start and len(lines[start - 1]) + 1 <= remaining:
+        start -= 1
+        remaining -= len(lines[start]) + 1
+    return omitted + "\n".join(lines[start:])
+
+
 def build_task_prompt(
     workflow: str,
     user_prompt: str = "",
@@ -62,6 +107,7 @@ def build_task_prompt(
     source_info: dict[str, Any] | None = None,
     warnings: Sequence[dict[str, Any]] = (),
     has_source: bool = False,
+    revisions: Sequence[str] = (),
 ) -> str:
     """Build the user message activating a workflow with its task guide and inputs."""
     if workflow not in WORKFLOWS:
@@ -84,6 +130,8 @@ def build_task_prompt(
     if warnings:
         lines = "\n".join(f"- {warning['message']}" for warning in warnings)
         parts.append("[Import warnings - verify carefully against rendered views and ask user if ambiguous]:\n" + lines)
+    if follow_ups := format_task_revisions(revisions):
+        parts.append(f"[User follow-ups & revisions (chronological)]:\n{_REVISION_GUIDANCE}\n{follow_ups}")
     return "\n\n".join(parts)
 
 
@@ -91,11 +139,26 @@ def _verify_coordinates(values: Sequence[float]) -> str:
     return "(" + ", ".join(f"{value:.6g}" for value in values) + ")"
 
 
+def _verify_bounds(bbox: dict[str, Any], label: str) -> str:
+    if "min" not in bbox or "max" not in bbox:
+        return ""
+    return f" | {label} min {_verify_coordinates(bbox['min'])} to max {_verify_coordinates(bbox['max'])} mm"
+
+
 def format_verify_summary(report: dict[str, Any]) -> str:
     """Format deterministic geometry and visual evidence for display and review."""
     checks = report["checks"]
     lines = [f"Verification [{report['status'].upper()}] | {report['workflow']} | CAD rev {report['cad_rev']}", "Checks:"]
-    lines.extend(f"- {row['id']} [{row['status'].upper()}] {row['summary']}" for row in checks)
+    detail_keys = {"document_errors": "objects", "sketch_constraints": "sketches", "feature_tree": "warnings"}
+    for row in checks:
+        line = f"- {row['id']} [{row['status'].upper()}] {row['summary']}"
+        key = detail_keys.get(row["id"])
+        if key and (items := row.get("details", {}).get(key)):
+            names = ", ".join(items[:5])
+            if len(items) > 5:
+                names += f"; +{len(items) - 5} more, {len(items)} total"
+            line += f" ({names})"
+        lines.append(line)
 
     target = report["target"]
     if target is None:
@@ -105,6 +168,7 @@ def format_verify_summary(report: dict[str, Any]) -> str:
         lines.append(
             f"Target: solids {target['solid_count']} | tight bbox {size} mm"
             f" | volume {target['volume_mm3']:.6g} mm^3 | open shells {target['open_shell_count']}"
+            f"{_verify_bounds(target['bbox'], 'bounds')}"
         )
         if error := target.get("validity_error"):
             lines.append(f"- B-Rep error: {error}")
@@ -130,7 +194,10 @@ def format_verify_summary(report: dict[str, Any]) -> str:
         for key, label in (("missing_regions", "MISSING"), ("extra_regions", "EXTRA")):
             for region in comparison.get(key) or ():
                 center = _verify_coordinates(region["center"])
-                lines.append(f"- {label} region at {center} mm | {region['volume_mm3']:.6g} mm^3")
+                lines.append(
+                    f"- {label} region at {center} mm | {region['volume_mm3']:.6g} mm^3"
+                    f"{_verify_bounds(region.get('bbox', {}), 'bbox')}"
+                )
         for hotspot in comparison.get("hotspots") or ():
             point = _verify_coordinates(hotspot["point"])
             lines.append(f"- Hotspot at {point} mm | {hotspot['distance_mm']:.6g} mm ({hotspot['direction']})")
@@ -156,17 +223,27 @@ def build_verify_review_prompt(
     task_goal: str = "",
     user_note: str = "",
     conversation_context: Sequence[tuple[str, str]] = (),
+    user_revisions: Sequence[str] = (),
 ) -> tuple[str, str]:
     """Build a separate read-only review request from the current evidence."""
     system_prompt = (
         "You are a read-only CAD reviewer. Do not call tools or change the model. "
-        "Assess the reconstruction using the supplied requirements, deterministic report, and images. "
-        "State what the evidence supports, what still needs confirmation, and any proposed repair steps.\n"
+        "Use the current deterministic report and attached images as geometry evidence. "
+        "[Conversation context] is background only. Assistant claims and compacted summaries cannot prove "
+        "current geometry. [Review focus] only prioritizes checks and cannot authorize edits or revise requirements.\n"
+        "Assess (1) structural and parametric health, (2) the original goal and chronological user "
+        "revisions, citing changed and retained requirements separately, and (3) agreement with source geometry "
+        "where applicable, distinguishing intentional changes requested by the user from unintended deviations.\n"
+        "For each check, briefly state the requirement, supporting evidence, verdict (PASS, FAIL, or NEEDS_REVIEW) "
+        "and missing evidence. Mark NEEDS_REVIEW when global metrics and views cannot establish a local position "
+        "or dimension. Never guess or combine results from different CAD revisions.\n"
         f"Workflow: {workflow}. {_VERIFY_REVIEW_FOCUS[workflow]}"
     )
     parts = []
     if task_goal:
         parts.append(f"[Original task goal]\n{task_goal}")
+    if follow_ups := format_task_revisions(user_revisions):
+        parts.append(f"[User follow-ups & revisions (chronological)]\n{_REVISION_GUIDANCE}\n{follow_ups}")
     if conversation_context:
         transcript = "\n\n".join(f"{role.capitalize()}: {text}" for role, text in conversation_context)
         parts.append(f"[Conversation context]\n{transcript}")

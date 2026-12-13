@@ -146,6 +146,7 @@ def cad_inspect(
     geometry: str | None = None,
     offset: int = 0,
     limit: int | None = None,
+    region: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Inspect the document tree, writable properties, or geometry handles."""
     doc = session.document
@@ -169,7 +170,12 @@ def cad_inspect(
     obj = resolve_object(doc, object_name)
     if geometry is not None:
         start = max(0, offset)
-        total, items = list_geometry_page(obj, geometry, offset=start, limit=limit)
+        region_bounds = None
+        if region is not None:
+            region_bounds = (tuple(float(v) for v in region["min"]), tuple(float(v) for v in region["max"]))
+        if (region is not None or geometry == "facets") and limit is None:
+            limit = 20
+        total, items = list_geometry_page(obj, geometry, offset=start, limit=limit, region=region_bounds)
         return {"name": obj.Name, "rev": rev, "geometry": geometry, "total": total, "offset": start, "items": items}
     out: dict[str, Any] = {
         "name": obj.Name,

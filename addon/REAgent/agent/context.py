@@ -199,7 +199,10 @@ def compact_with_summary(
         summary_prompt = [
             Message(
                 role="system",
-                text="Summarize the CAD modeling history concisely in plain text. Preserve geometry names, dimensions, constraints, resolved errors, and current state.",
+                text=(
+                    "Summarize CAD geometry names, dimensions, constraints, fixes and state in plain text. "
+                    "Separate user corrections, modeling assumptions, verified results and open checks."
+                ),
             ),
             Message(
                 role="user",

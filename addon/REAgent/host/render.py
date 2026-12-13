@@ -11,6 +11,7 @@ from typing import Any
 from REAgent.errors import CadError, ProtocolError
 from REAgent.host.primitives import SessionState
 from REAgent.host.properties import select_primary_shape, shape_tight_bbox
+from REAgent.tools import validate_box
 
 _INV_SQRT3 = 1.0 / math.sqrt(3.0)
 _INV_SQRT6 = 1.0 / math.sqrt(6.0)
@@ -91,31 +92,6 @@ def _camera_quaternion(forward: _Vec3, up: _Vec3) -> tuple[float, float, float, 
         qw, qx, qy, qz = (m10 - m01) / s, (m02 + m20) / s, (m12 + m21) / s, 0.25 * s
     norm = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
     return (qx / norm, qy / norm, qz / norm, qw / norm)
-
-
-def validate_frame_box(frame_box: Any) -> tuple[_Vec3, _Vec3]:
-    """Validate a world-coordinate bounding box supplied over the bridge."""
-    if not isinstance(frame_box, dict) or frame_box.keys() != {"min", "max"}:
-        raise ProtocolError("invalid_request", "frame_box must contain 'min' and 'max' coordinate lists")
-
-    corners = []
-    for key in ("min", "max"):
-        point = frame_box[key]
-        message = f"frame_box '{key}' must be a list of three finite numbers"
-        if not isinstance(point, list) or len(point) != 3 or any(type(n) not in (int, float) for n in point):
-            raise ProtocolError("invalid_request", message)
-        try:
-            corner = tuple(float(n) for n in point)
-        except OverflowError as exc:
-            raise ProtocolError("invalid_request", message) from exc
-        if not all(math.isfinite(n) for n in corner):
-            raise ProtocolError("invalid_request", message)
-        corners.append(corner)
-
-    lo, hi = corners
-    if any(upper < lower for lower, upper in zip(lo, hi)) or lo == hi:
-        raise ProtocolError("invalid_request", "frame_box 'max' must be at least 'min' on each axis with a positive span")
-    return lo, hi
 
 
 def _frame_camera(camera_node: Any, coin: Any, frame: tuple[_Vec3, _Vec3], forward: _Vec3, up: _Vec3) -> None:
@@ -323,7 +299,9 @@ def cad_render(
         final = render_hlr_three_view(shape, qt_core=qt_core, qt_gui=qt_gui)
         directions = _HLR_VIEWS
     else:
-        frame = validate_frame_box(frame_box) if frame_box is not None else None
+        frame = validate_box(
+            frame_box, field_name="frame_box", error_code="invalid_request", require_positive_span=True,
+        ) if frame_box is not None else None
         gui, coin, qt_core, qt_gui = _render_modules()
         document_name = session.binding.document
         gui_doc = gui.getDocument(document_name)

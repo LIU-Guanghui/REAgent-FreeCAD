@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import math
 import re
 from typing import Any
 
@@ -45,14 +46,38 @@ _REV_PROP = {
 
 TOOLS_BY_NAME: dict[str, ToolSpec] = {
     "cad_inspect": ToolSpec(
-        description="Inspect document feature tree, writable property metadata, BoundBox, or paginated 1-based faces/edges.",
+        description="Inspect the document tree, writable property metadata, BoundBox, or paginated geometry.",
         input_schema={
             "type": "object",
             "properties": {
                 "object_name": {"type": "string", "description": "Optional object name; omit to list document tree."},
-                "geometry": {"type": "string", "enum": ["faces", "edges"], "description": "Optional subelement list kind."},
-                "offset": {"type": "integer", "minimum": 0, "description": "Optional 0-based start index when reading faces/edges."},
-                "limit": {"type": "integer", "minimum": 1, "description": "Optional maximum item count when reading faces/edges."},
+                "geometry": {
+                    "type": "string", "enum": ["faces", "edges", "facets"],
+                    "description": (
+                        "Original 1-based FaceN/EdgeN handles or read-only mesh facets "
+                        "(object_name required, original index and points with three XYZ vertices in mm)."
+                    ),
+                },
+                "region": {
+                    "type": "object",
+                    "properties": {
+                        key: {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}
+                        for key in ("min", "max")
+                    },
+                    "required": ["min", "max"], "additionalProperties": False,
+                    "description": (
+                        "Requires object_name and geometry. Match bounds intersecting this closed XYZ box "
+                        "in object geometry summary coordinates (mm), including slices and single points."
+                    ),
+                },
+                "offset": {
+                    "type": "integer", "minimum": 0,
+                    "description": "0-based offset into matches.",
+                },
+                "limit": {
+                    "type": "integer", "minimum": 1,
+                    "description": "Page size. With region or facets, 1-64 (default 20).",
+                },
                 "workspace": {"type": "string", "enum": ["target", "source"], "default": "target", "description": "Workspace role to inspect."},
             },
             "additionalProperties": False,
@@ -214,6 +239,34 @@ def has_topology_subelements(value: Any) -> bool:
     return False
 
 
+def validate_box(
+    raw: Any, *, field_name: str, error_code: str, require_positive_span: bool = False,
+) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+    """Validate closed bounds, optionally requiring extent along at least one axis."""
+    if not isinstance(raw, dict) or raw.keys() != {"min", "max"}:
+        raise ProtocolError(error_code, f"{field_name} must contain 'min' and 'max' coordinate lists")
+
+    corners = []
+    for key in ("min", "max"):
+        point = raw[key]
+        message = f"{field_name} '{key}' must be a list of three finite numbers"
+        if not isinstance(point, list) or len(point) != 3 or any(type(n) not in (int, float) for n in point):
+            raise ProtocolError(error_code, message)
+        try:
+            corner = tuple(float(n) for n in point)
+        except OverflowError as exc:
+            raise ProtocolError(error_code, message) from exc
+        if not all(math.isfinite(n) for n in corner):
+            raise ProtocolError(error_code, message)
+        corners.append(corner)
+
+    lo, hi = corners
+    if any(upper < lower for lower, upper in zip(lo, hi)) or (require_positive_span and lo == hi):
+        suffix = " with a positive span" if require_positive_span else ""
+        raise ProtocolError(error_code, f"{field_name} 'max' must be at least 'min' on each axis{suffix}")
+    return lo, hi
+
+
 def normalize_tool_args(name: str, args: Any) -> dict[str, Any]:
     """Validate a tool's argument dictionary against its schema."""
 
@@ -251,6 +304,21 @@ def normalize_tool_args(name: str, args: Any) -> dict[str, Any]:
                 raise ProtocolError("invalid_tool_args", f"Field '{field}' must be str, got {type(val).__name__}")
             if "enum" in fschema and val not in fschema["enum"]:
                 raise ProtocolError("invalid_tool_args", f"Field '{field}' must be one of {fschema['enum']}, got {val!r}")
+
+    if name == "cad_inspect":
+        has_region = "region" in out
+        is_facets = out.get("geometry") == "facets"
+        if has_region or is_facets:
+            if not out.get("object_name", "").strip():
+                raise ProtocolError("invalid_tool_args", "region or facets requires object_name")
+            if has_region:
+                if not out.get("geometry"):
+                    raise ProtocolError("invalid_tool_args", "region requires geometry")
+                validate_box(out["region"], field_name="region", error_code="invalid_tool_args", require_positive_span=False)
+            if out.get("offset", 0) < 0:
+                raise ProtocolError("invalid_tool_args", "offset must be non-negative")
+            if "limit" in out and not 1 <= out["limit"] <= 64:
+                raise ProtocolError("invalid_tool_args", "limit must be between 1 and 64")
 
     if name == "cad_render" and out.get("mode") == "hlr" and out.get("workspace") == "source":
         raise ProtocolError("invalid_tool_args", "HLR projection is only supported on the target workspace")

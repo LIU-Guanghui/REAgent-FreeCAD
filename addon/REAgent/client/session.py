@@ -45,12 +45,17 @@ _VERIFY_REVIEW_REQUEST = "[Verification review]"
 def _review_context(messages: Sequence[Message]) -> list[tuple[str, str]]:
     """Keep recent conversation text and the latest user message for review."""
     # The latest instruction can follow the task guide in the same message.
-    history = [
-        (message.role, text[-600:]) for message in messages
-        if message.role in ("user", "assistant")
-        and (text := message.text.strip())
-        and not text.startswith(_VERIFY_REVIEW_REQUEST)
-    ]
+    history = []
+    previous_was_review = False
+    for message in messages:
+        role = message.role
+        text = message.text.strip()
+        review_reply = previous_was_review and role == "assistant"
+        previous_was_review = role == "user" and text.startswith(_VERIFY_REVIEW_REQUEST)
+        if previous_was_review or review_reply:
+            continue
+        if role in ("user", "assistant") and text:
+            history.append((role, text[-600:]))
     recent = history[-4:]
     if not any(role == "user" for role, _ in recent):
         latest_user = next((row for row in reversed(history) if row[0] == "user"), None)
@@ -95,6 +100,7 @@ class CadSession:
         self.reference_images: list[dict[str, Any]] = []
         self._pending_task_prompt: str | None = None
         self._task_goal: str | None = None
+        self._task_revisions: list[str] = []
         self._journal: SessionJournal | None = None
         self._loop: AgentLoop | None = None
         self._usage = Usage()
@@ -306,6 +312,7 @@ class CadSession:
         self.reference_images = data.get("reference_images") or []
         self._pending_task_prompt = data.get("pending_task_prompt")
         self._task_goal = data.get("task_goal")
+        self._task_revisions = list(data.get("task_revisions") or ())
         if isinstance(data.get("usage"), dict):
             self._usage = Usage.from_dict(data["usage"])
         if workflow is not None and self.session_dir is not None:
@@ -406,31 +413,32 @@ class CadSession:
     ) -> AgentResult:
         """Run a user turn and persist the updated history and journal."""
         loop = self._prepare_loop_for_turn()
-        prompt = user_text.strip()
-        journal_prompt = prompt
+        clean_user = user_text.strip()
+        prompt = clean_user
         pending = self._pending_task_prompt
+        journal_prompt = clean_user or (self._task_goal if pending else None)
         if pending:
-            journal_prompt = prompt or self._task_goal
-            prompt = f"{pending}\n\n{prompt}" if prompt else pending
+            prompt = f"{pending}\n\n{clean_user}" if clean_user else pending
         elif not prompt:
             raise ConfigError("empty_prompt", "Enter a prompt when there is no pending task")
+
+        accepted = False
+
+        def handle_event(ev: AgentEvent) -> None:
+            nonlocal accepted
+            if not accepted and ev.kind == "assistant_message" and ev.step == 1:
+                accepted = True
+                self._pending_task_prompt = None
+                if self.workflow is not None and clean_user:
+                    self._task_revisions.append(clean_user)
+            self._handle_event(ev, on_event)
 
         started = time.monotonic()
         try:
             if self._journal is not None and journal_prompt:
                 self._journal.record("user", journal_prompt)
-            attachments: Sequence[Attachment] = ()
-            if pending:
-                attachments = self._load_reference_attachments()
-                before_len = len(loop.messages)
-                before_last = loop.messages[-1] if loop.messages else None
-            result = loop.run(
-                prompt, attachments=attachments, on_event=lambda ev: self._handle_event(ev, on_event), cancel=cancel,
-            )
-            if pending and (
-                len(loop.messages) != before_len or (loop.messages and loop.messages[-1] is not before_last)
-            ):
-                self._pending_task_prompt = None
+            attachments = self._load_reference_attachments() if pending else ()
+            result = loop.run(prompt, attachments=attachments, on_event=handle_event, cancel=cancel)
             self._store.persist_conversation(self._session_id, loop.messages, loop.usage)
             self._persist_session()
         except Exception as exc:
@@ -677,6 +685,7 @@ class CadSession:
             check_verify_cancelled(cancel)
             system_prompt, user_text = build_verify_review_prompt(
                 report, workflow=workflow, task_goal=self._task_goal or "", user_note=user_note,
+                user_revisions=self._task_revisions,
                 conversation_context=_review_context(loop.messages),
             )
             messages = (
@@ -861,6 +870,7 @@ class CadSession:
             source_info=self.source_info,
             warnings=self.warnings,
             has_source=self.source_binding is not None,
+            revisions=self._task_revisions,
         )
 
     def _snapshot_provider(self) -> str:
@@ -945,6 +955,7 @@ class CadSession:
             payload["source"] = source.to_dict()
         payload["pending_task_prompt"] = self._pending_task_prompt
         payload["task_goal"] = self._task_goal
+        payload["task_revisions"] = list(self._task_revisions)
         self._store.persist_session(self._session_id, payload)
 
     def _reload_conversation(self) -> None:
