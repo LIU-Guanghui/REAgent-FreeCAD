@@ -114,6 +114,42 @@ def evict_old_images(messages: Sequence[Message], *, drop_all: bool = False) -> 
     return updated, evicted
 
 
+def evict_old_tool_outputs(
+    messages: Sequence[Message],
+    *,
+    min_chars: int = 2000,
+    keep_recent: int = 2,
+) -> tuple[list[Message] | None, int]:
+    """Replace bulky non-error tool outputs in older turns with compact placeholders."""
+
+    older_end, tools_start, _ = _history_boundaries(messages)
+
+    def is_bulky(msg: Message) -> bool:
+        return (
+            msg.role == "tool"
+            and msg.tool_result is not None
+            and not msg.tool_result.is_error
+            and len(msg.tool_result.content) >= min_chars
+        )
+
+    older_bulky = [idx for idx in range(0, older_end) if is_bulky(messages[idx])]
+    tail_count = sum(1 for idx in range(tools_start, len(messages)) if is_bulky(messages[idx]))
+    keep_older = max(0, keep_recent - tail_count)
+    to_evict = older_bulky if keep_older == 0 else older_bulky[:-keep_older]
+    if not to_evict:
+        return None, 0
+
+    updated = list(messages)
+    for idx in to_evict:
+        msg = messages[idx]
+        tr = msg.tool_result
+        updated[idx] = replace(
+            msg,
+            tool_result=replace(tr, content=f"[omitted earlier {tr.name} output ({len(tr.content)} chars)]"),
+        )
+    return updated, len(to_evict)
+
+
 def extract_original_goal(messages: Sequence[Message]) -> str:
     """Extract the initial user goal reliably, including across multiple compactions and bracketed text."""
 

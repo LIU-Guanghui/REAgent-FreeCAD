@@ -8,7 +8,7 @@ from typing import Any
 from REAgent.errors import CadError, ProtocolError
 from REAgent.tools import normalize_str_list
 
-_READONLY_FLAGS = frozenset({"ReadOnly", "Immutable", "Output"})
+_STATIC_READONLY_FLAGS = frozenset({"Immutable", "Output"})
 _INTERNAL_PROPS = frozenset({"Shape", "Proxy", "ExpressionEngine", "Tip", "Origin", "Visibility", "Label2", "PlacementList"})
 _INTS = frozenset({"App::PropertyInteger", "App::PropertyIntegerConstraint"})
 _FLOATS = frozenset({
@@ -44,14 +44,22 @@ def _vec(vector: Any) -> list[float]:
     return [round(component, 6) for component in _vec_exact(vector)]
 
 
-def _is_writable(obj: Any, prop: str, ptype: str) -> bool:
+def _is_statically_writable(obj: Any, prop: str, ptype: str) -> bool:
     if ptype not in _SUPPORTED_TYPES or prop in _INTERNAL_PROPS:
         return False
     if prop == "Group" and obj.TypeId != "PartDesign::Boolean":
         return False
-    if not _READONLY_FLAGS.isdisjoint(obj.getPropertyStatus(prop)) or "ReadOnly" in obj.getEditorMode(prop):
+    if not _STATIC_READONLY_FLAGS.isdisjoint(obj.getPropertyStatus(prop)):
         return False
     return not any(path == prop or path.startswith(f"{prop}.") for path, _ in obj.ExpressionEngine)
+
+
+def _is_dynamic_readonly(obj: Any, prop: str) -> bool:
+    return "ReadOnly" in obj.getPropertyStatus(prop) or "ReadOnly" in obj.getEditorMode(prop)
+
+
+def _is_writable(obj: Any, prop: str, ptype: str) -> bool:
+    return _is_statically_writable(obj, prop, ptype) and not _is_dynamic_readonly(obj, prop)
 
 
 def writable_properties(obj: Any) -> list[str]:
@@ -192,14 +200,28 @@ def _convert_value(doc: Any, obj: Any, prop: str, ptype: str, val: Any) -> Any:
 
 def apply_properties(doc: Any, obj: Any, properties: dict[str, Any]) -> None:
     """Validate and write each property within the caller's native transaction."""
-    order = sorted(properties, key=lambda key: 0 if key == "AttachmentSupport" else 1 if key == "MapMode" else 2)
-    for prop in order:
+    for prop in sorted(properties):
         if prop not in obj.PropertiesList:
             raise CadError("unknown_property", f"Unknown property '{prop}' on {obj.TypeId}", details={"writable_properties": writable_properties(obj)})
-        ptype = obj.getTypeIdOfProperty(prop)
-        if not _is_writable(obj, prop, ptype):
+    pending = sorted(properties, key=lambda key: (0 if key == "AttachmentSupport" else 1 if key == "MapMode" else 2, key))
+    while pending:
+        deferred: list[str] = []
+        progressed = False
+        for prop in pending:
+            ptype = obj.getTypeIdOfProperty(prop)
+            if not _is_statically_writable(obj, prop, ptype):
+                raise CadError("readonly_property", f"Property '{prop}' on {obj.TypeId} is read-only", details={"writable_properties": writable_properties(obj)})
+            if _is_dynamic_readonly(obj, prop):
+                deferred.append(prop)
+                continue
+            setattr(obj, prop, _convert_value(doc, obj, prop, ptype, properties[prop]))
+            progressed = True
+        if not deferred:
+            return
+        if not progressed:
+            prop = deferred[0]
             raise CadError("readonly_property", f"Property '{prop}' on {obj.TypeId} is read-only", details={"writable_properties": writable_properties(obj)})
-        setattr(obj, prop, _convert_value(doc, obj, prop, ptype, properties[prop]))
+        pending = deferred
 
 
 def object_bbox(obj: Any) -> dict[str, Any] | None:
@@ -275,6 +297,15 @@ def select_primary_shape(doc: Any) -> tuple[Any | None, dict[str, Any]]:
     return Part.makeCompound(final_shapes), info
 
 
+def _compact_bbox(item: Any) -> dict[str, list[float]] | None:
+    if (bb := getattr(item, "BoundBox", None)) is None:
+        return None
+    return {
+        "min": [round(bb.XMin, 4), round(bb.YMin, 4), round(bb.ZMin, 4)],
+        "max": [round(bb.XMax, 4), round(bb.YMax, 4), round(bb.ZMax, 4)],
+    }
+
+
 def _face_summary(index: int, face: Any) -> dict[str, Any]:
     surface = face.Surface
     surface_type = type(surface).__name__
@@ -284,21 +315,36 @@ def _face_summary(index: int, face: Any) -> dict[str, Any]:
         "center": _vec(face.CenterOfMass),
         "area": round(face.Area, 6),
     }
+    if bbox := _compact_bbox(face):
+        row["bbox"] = bbox
     if surface_type == "Plane":
         row["normal"] = _vec(face.normalAt(0, 0))
-    if hasattr(surface, "Axis") and hasattr(surface, "Radius"):
+    if hasattr(surface, "MajorRadius") and hasattr(surface, "MinorRadius"):
+        row["major_radius"] = round(surface.MajorRadius, 6)
+        row["minor_radius"] = round(surface.MinorRadius, 6)
+        if hasattr(surface, "Axis"):
+            row["axis"] = _vec(surface.Axis)
+        if hasattr(surface, "Center"):
+            row["axis_point"] = _vec(surface.Center)
+    elif hasattr(surface, "Axis") and hasattr(surface, "Radius"):
         row["axis"] = _vec(surface.Axis)
         row["radius"] = round(surface.Radius, 6)
         if hasattr(surface, "Center"):
             row["axis_point"] = _vec(surface.Center)
+        if hasattr(surface, "SemiAngle"):
+            row["semi_angle_deg"] = round(math.degrees(surface.SemiAngle), 6)
+    elif hasattr(surface, "Radius") and hasattr(surface, "Center"):
+        row["radius"] = round(surface.Radius, 6)
+        row["surface_center"] = _vec(surface.Center)
     return row
 
 
 def _edge_summary(index: int, edge: Any) -> dict[str, Any]:
     curve, vertices = edge.Curve, edge.Vertexes
+    curve_type = type(curve).__name__
     row: dict[str, Any] = {
         "ref": f"Edge{index}",
-        "type": type(curve).__name__,
+        "type": curve_type,
         "length": round(edge.Length, 6),
     }
     if len(vertices) >= 2:
@@ -307,6 +353,24 @@ def _edge_summary(index: int, edge: Any) -> dict[str, Any]:
     if hasattr(curve, "Center") and hasattr(curve, "Radius"):
         row["center"] = _vec(curve.Center)
         row["radius"] = round(curve.Radius, 6)
+    if hasattr(curve, "Axis"):
+        row["axis"] = _vec(curve.Axis)
+    if hasattr(curve, "MajorRadius") and hasattr(curve, "MinorRadius"):
+        row["major_radius"] = round(curve.MajorRadius, 6)
+        row["minor_radius"] = round(curve.MinorRadius, 6)
+    if (
+        curve_type not in ("Line", "Circle")
+        and hasattr(edge, "valueAt")
+        and hasattr(edge, "FirstParameter")
+        and hasattr(edge, "LastParameter")
+    ):
+        p0, p1 = edge.FirstParameter, edge.LastParameter
+        if curve_type in ("BSplineCurve", "BezierCurve"):
+            row["samples"] = [_vec(edge.valueAt(p0 + fraction * (p1 - p0))) for fraction in (0.25, 0.5, 0.75)]
+            if bbox := _compact_bbox(edge):
+                row["bbox"] = bbox
+        else:
+            row["midpoint"] = _vec(edge.valueAt(0.5 * (p0 + p1)))
     return row
 
 

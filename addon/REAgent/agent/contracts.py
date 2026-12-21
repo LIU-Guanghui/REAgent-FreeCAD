@@ -12,7 +12,7 @@ from REAgent.model.contracts import ToolCall, ToolResult, Usage
 class AgentConfig:
     """Step and context-window bounds for an AgentLoop."""
 
-    max_steps: int = 40
+    max_steps: int = 100
     context_window: int = 128000
 
 

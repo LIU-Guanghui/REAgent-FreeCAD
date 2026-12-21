@@ -41,12 +41,12 @@ class SessionJournal:
         """Update named journal metadata fields."""
         self._data.update(fields)
 
-    def record(self, kind: str, summary: str, **fields: Any) -> bool:
+    def record(self, kind: str, summary: str, *, max_summary_len: int = 320, **fields: Any) -> bool:
         """Append one bounded event and write the journal."""
         entry = {
             "ts": _now_time(),
             "kind": kind,
-            "summary": sanitize_text(summary, 320),
+            "summary": sanitize_text(summary, max_summary_len),
             **{key: value for key, value in fields.items() if value is not None},
         }
         events = self._data["events"]

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from REAgent.errors import CadError
 from REAgent.host.properties import (
@@ -29,6 +29,16 @@ _DEFAULT_HIDDEN_DATUM_TYPES = frozenset({
     "PartDesign::Point",
     "PartDesign::CoordinateSystem",
 })
+
+_TRANSFORM_FEATURE_TYPES = frozenset({
+    "PartDesign::Mirrored",
+    "PartDesign::LinearPattern",
+    "PartDesign::PolarPattern",
+    "PartDesign::Scaled",
+    "PartDesign::MultiTransform",
+})
+
+_CONSUMED_SKETCH_PROPS = ("Profile", "Sections", "Spine", "AuxillerySpine")
 
 
 @dataclass(slots=True)
@@ -112,6 +122,29 @@ def _require_valid_rev(session: SessionState, payload: Any, rev: str | None) -> 
         )
 
 
+def _hide_consumed_sketches(obj: Any, prop_names: Iterable[str]) -> None:
+    if not obj.TypeId.startswith("PartDesign::"):
+        return
+    for prop in prop_names:
+        if prop not in _CONSUMED_SKETCH_PROPS:
+            continue
+        value = getattr(obj, prop, None)
+        if value is None:
+            continue
+        if isinstance(value, tuple) and len(value) == 2 and isinstance(value[1], (list, tuple)):
+            targets = [value[0]]
+        elif isinstance(value, (list, tuple)):
+            targets = [item[0] if isinstance(item, tuple) else item for item in value]
+        else:
+            targets = [value]
+        for target in targets:
+            if (
+                getattr(target, "TypeId", None) == "Sketcher::SketchObject"
+                and (view_obj := getattr(target, "ViewObject", None)) is not None
+            ):
+                view_obj.Visibility = False
+
+
 def _run_transaction(
     session: SessionState,
     label: str,
@@ -139,6 +172,18 @@ def _run_transaction(
     return result
 
 
+def _body_tip_name(obj: Any) -> str | None:
+    tip = getattr(obj, "Tip", None)
+    return tip.Name if tip is not None else None
+
+
+def _body_inspection_fields(obj: Any) -> dict[str, Any]:
+    return {
+        "tip": _body_tip_name(obj),
+        "group": [member.Name for member in obj.Group if member.TypeId != "App::Origin"],
+    }
+
+
 def cad_inspect(
     session: SessionState,
     *,
@@ -158,6 +203,8 @@ def cad_inspect(
             bbox = object_bbox(obj)
             if bbox is not None:
                 row["bbox"] = bbox
+            if obj.TypeId == "PartDesign::Body":
+                row["tip"] = _body_tip_name(obj)
             objects.append(row)
         primary_shape, _ = select_primary_shape(doc)
         return {
@@ -189,6 +236,8 @@ def cad_inspect(
     bbox = object_bbox(obj)
     if bbox is not None:
         out["bbox"] = bbox
+    if obj.TypeId == "PartDesign::Body":
+        out.update(_body_inspection_fields(obj))
     return out
 
 
@@ -217,6 +266,12 @@ def cad_create(
             body = None
             obj = doc.addObject(type_id, name)
         apply_properties(doc, obj, props)
+        if (
+            body is not None
+            and obj.TypeId in _TRANSFORM_FEATURE_TYPES
+            and (obj.TypeId == "PartDesign::MultiTransform" or bool(props.get("Originals")))
+        ):
+            body.Tip = obj
         if obj.TypeId in _DEFAULT_HIDDEN_DATUM_TYPES and (view_obj := getattr(obj, "ViewObject", None)) is not None:
             view_obj.Visibility = False
         result = {"name": obj.Name, "type": obj.TypeId}
@@ -224,7 +279,10 @@ def cad_create(
             result["body"] = body.Name
         return result
 
-    return _run_transaction(session, intent or f"Create {name}", run)
+    result = _run_transaction(session, intent or f"Create {name}", run)
+    created_obj = resolve_object(doc, result["name"])
+    _hide_consumed_sketches(created_obj, props)
+    return result
 
 
 def cad_modify(

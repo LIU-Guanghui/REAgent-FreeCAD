@@ -8,7 +8,7 @@ import time
 from typing import Callable, Sequence
 
 from REAgent.errors import ModelError, REAgentError
-from REAgent.agent.context import compact_with_summary, evict_old_images, has_compactable_history
+from REAgent.agent.context import compact_with_summary, evict_old_images, evict_old_tool_outputs, has_compactable_history
 from REAgent.agent.contracts import AgentConfig, AgentEvent, AgentResult, ToolExecutor
 from REAgent.model.contracts import (
     Attachment,
@@ -104,11 +104,21 @@ class AgentLoop:
         started = time.monotonic()
         overflow = reason == "context_overflow"
         if reason != "manual" and (not overflow or not has_compactable_history(self._messages)):
-            evicted_msgs, _ = evict_old_images(self._messages, drop_all=overflow)
-            if evicted_msgs is not None:
-                self._messages = evicted_msgs
+            evicted_msgs, evicted_images = evict_old_images(self._messages, drop_all=overflow)
+            candidate = evicted_msgs if evicted_msgs is not None else self._messages
+            if not overflow:
+                evicted_text_msgs, evicted_tools = evict_old_tool_outputs(candidate)
+            else:
+                evicted_text_msgs, evicted_tools = None, 0
+            if evicted_images > 0 or evicted_tools > 0:
+                self._messages = evicted_text_msgs if evicted_text_msgs is not None else candidate
                 self.last_usage = None
-                stage = "drop_overflow_images" if overflow else "evict_images"
+                if overflow:
+                    stage = "drop_overflow_images"
+                elif evicted_tools > 0:
+                    stage = "evict_stale_results"
+                else:
+                    stage = "evict_images"
                 self._emit(on_event, "compacted", step, {"stage": stage, "duration_ms": _elapsed_ms(started)})
                 return True
 

@@ -4,8 +4,8 @@ Read when: Creating `Pad`, `Pocket`, `Revolution`, `Groove`, `Hole`, `Loft`, or 
 
 | Operation | Native `TypeId` | Key Writable Properties |
 | --- | --- | --- |
-| Linear extrusion add | `PartDesign::Pad` | `Profile`, `SideType` (`"One side"`, `"Two sides"`), `Type` (`"Length"`, `"UpToLast"`, `"UpToFirst"`, `"UpToFace"`), `Type2`, `Length`, `Length2`, `Midplane`, `Reversed`, `UpToFace` |
-| Linear extrusion cut | `PartDesign::Pocket` | `Profile`, `SideType`, `Type` (`"Length"`, `"ThroughAll"`, `"UpToFirst"`, `"UpToFace"`), `Type2`, `Length`, `Length2`, `Midplane`, `Reversed`, `UpToFace` |
+| Linear extrusion add | `PartDesign::Pad` | `Profile`, `SideType` (`"One side"`, `"Two sides"`, `"Symmetric"`), `Type` (`"Length"`, `"UpToLast"`, `"UpToFirst"`, `"UpToFace"`), `Type2`, `Length`, `Length2`, `Reversed`, `UpToFace` |
+| Linear extrusion cut | `PartDesign::Pocket` | `Profile`, `SideType` (`"One side"`, `"Two sides"`, `"Symmetric"`), `Type` (`"Length"`, `"ThroughAll"`, `"UpToFirst"`, `"UpToFace"`), `Type2`, `Length`, `Length2`, `Reversed`, `UpToFace` |
 | Rotational add | `PartDesign::Revolution` | `Profile`, `ReferenceAxis`, `Angle`, `Angle2`, `Midplane`, `Reversed` |
 | Rotational cut | `PartDesign::Groove` | `Profile`, `ReferenceAxis`, `Angle`, `Angle2`, `Midplane`, `Reversed` |
 | Standard coaxial hole | `PartDesign::Hole` | `Profile`, `DepthType` (`"Dimension"`, `"ThroughAll"`), `Depth`, `Diameter`, `HoleCutType`, `HoleCutDiameter`, `HoleCutDepth`, `Threaded`, `ThreadType`, `Reversed` |

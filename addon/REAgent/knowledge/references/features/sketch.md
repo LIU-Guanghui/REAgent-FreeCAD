@@ -44,4 +44,5 @@ Every item in `constraints` requires a non-empty string `"kind"` matching one of
 
 Aim for `fully_constrained: true` before extruding/revolving profiles.
 
-- If `solve_status != 0` or the profile looks wrong, check contour closure, `construction` flags, over- or underconstraint, and the support plane. For in-place edits, read constraint indices with `cad_inspect(object_name=...)` and use `cad_sketch(name=..., update_constraints=[{"index": i, "value": v}])` only for `active`, `driving` dimensional constraints without `expression_driven`. Omit `support`, `geometry`, `constraints`, `external_geometry`, and `parent` from that call.
+- If `solve_status != 0` or the profile looks wrong, check contour closure, `construction` flags, over- or underconstraint, and the support plane. FreeCAD solver error numbers are 1-based (`1` maps to `constraints[0]`); convert to 0-based indices when removing redundant or conflicting constraints.
+- For in-place edits, read 0-based indices with `cad_inspect(object_name=...)` and call `cad_sketch(name=..., update_constraints=[{"index": i, "value": v}])` only on `active`, `driving` dimensional constraints without `expression_driven`, omitting `support`, `geometry`, `constraints`, `external_geometry`, and `parent`.

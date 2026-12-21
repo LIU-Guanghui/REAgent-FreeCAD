@@ -2,7 +2,7 @@ Read when: Reconstructing from a B-Rep STEP Source (`stp2cad`).
 
 ## Task Strategy (`stp2cad`)
 
-1. Survey the Source tree with `cad_inspect(workspace="source")` and the overall shape with `cad_render(workspace="source", mode="four_view")`. Take dimensions from targeted B-Rep `cad_inspect` queries—narrowing to a local region when investigating a specific area—rather than guessing from renders.
+1. Survey the Source tree with `cad_inspect(workspace="source")` and the overall shape with `cad_render(workspace="source", mode="four_view")`. Take dimensions from targeted B-Rep `cad_inspect` queries rather than guessing from renders, narrowing to local `region` queries on dense models instead of paginating the whole solid into context.
 2. Reported bounds can extend beyond a trimmed face, local geometry at transitions or trimmed boundaries can underestimate the parent profile, and a local query returns only candidates in that object's coordinate frame. Use continuity, adjacency, and measured spans to infer editable design intent, widening the region or taking independent evidence if measurements are inconclusive.
 
 ## Self-check & Verification (`stp2cad`)

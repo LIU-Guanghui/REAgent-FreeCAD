@@ -175,8 +175,38 @@ def summarize_tool_event(
         details["status"] = res["status"]
         parts.append(f"status={res['status']}")
     if "checks" in res:
-        details["check_counts"] = counts = dict(Counter(check["status"] for check in res["checks"]))
+        checks = res["checks"]
+        details["check_counts"] = counts = dict(Counter(check["status"] for check in checks))
         parts.extend(f"{status}={count}" for status, count in counts.items())
+        failed = [check["id"] for check in checks if check["status"] != "pass" and check.get("id")]
+        if failed:
+            details["failed_checks"] = failed
+            parts.append(f"issues={','.join(failed)}")
+    comparison = res.get("comparison")
+    if isinstance(comparison, dict):
+        comp = {
+            key: round(value, 4) if isinstance(value, (int, float)) else value
+            for key in ("iou", "volume_diff_pct", "missing_volume_mm3", "extra_volume_mm3", "worst_p95_mm", "skipped_reason")
+            if (value := comparison.get(key)) is not None
+        }
+        if comp:
+            details["comparison"] = comp
+            if "iou" in comp:
+                parts.append(f"iou={comp['iou']}")
+            if "worst_p95_mm" in comp:
+                parts.append(f"p95={comp['worst_p95_mm']}mm")
+            if "skipped_reason" in comp:
+                parts.append(f"skipped={comp['skipped_reason']}")
+    if isinstance(res.get("items"), list):
+        details["returned"] = len(res["items"])
+    offset = args.get("offset")
+    if type(offset) is int and offset > 0:
+        details["offset"] = offset
+        parts.append(f"offset={offset}")
+    region = args.get("region")
+    if isinstance(region, dict):
+        details["region"] = region
+        parts.append("region")
     if "bbox" in res:
         details["bbox_mm"] = size = [round(axis, 3) for axis in res["bbox"]["size_mm"]]
         parts.append(f"bbox={size} mm")

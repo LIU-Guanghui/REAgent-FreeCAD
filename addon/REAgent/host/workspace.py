@@ -243,6 +243,13 @@ def open_session(
     }
 
 
+def _matching_fc_baks(parent: str, stem: str) -> set[str]:
+    return {
+        name for name in os.listdir(parent)
+        if name.startswith(f"{stem}.") and name.endswith(".FCBak")
+    }
+
+
 def save_session(session: SessionState, params: dict[str, Any], *, gui: Any) -> dict[str, Any]:
     """Save the bound Target document to an .FCStd file without clobbering unrelated models."""
     raw_path = params.get("path")
@@ -258,7 +265,8 @@ def save_session(session: SessionState, params: dict[str, Any], *, gui: Any) -> 
     doc = session.document
     if doc.HasPendingTransaction:
         raise CadError("pending_transaction", "Finish the active transaction before saving")
-    if os.path.lexists(abs_path):
+    existed_before = os.path.lexists(abs_path)
+    if existed_before:
         output = os.path.normcase(abs_path)
         doc_file = doc.FileName
         if (
@@ -269,11 +277,20 @@ def save_session(session: SessionState, params: dict[str, Any], *, gui: Any) -> 
         ):
             raise CadError("file_exists", f"Refusing to overwrite existing model file: {abs_path}")
 
+    if not existed_before:
+        stem = os.path.splitext(os.path.basename(abs_path))[0]
+        existing_baks = _matching_fc_baks(parent, stem)
     doc.saveAs(abs_path)
     session.saved_path = abs_path
     gui_doc = gui.getDocument(session.binding.document)
     if gui_doc is None or (gui_doc.Modified and not gui_doc.save()):
         raise CadError("save_failed", "FreeCAD GUI document save sync did not complete")
+    if not existed_before:
+        for name in _matching_fc_baks(parent, stem) - existing_baks:
+            try:
+                os.remove(os.path.join(parent, name))
+            except OSError:
+                pass
 
     return {
         "saved": True,

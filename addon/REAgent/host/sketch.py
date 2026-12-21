@@ -226,6 +226,7 @@ def _constraint_meta(sketch: Any, index: int, con: Any, expr_keys: set[str]) -> 
     name = con.Name
     indexed_path = f"Constraints[{index}]"
     named_path = f"Constraints.{name}"
+    is_dim = con.Type in _DIMENSIONS
     expr_driven = any(
         key == indexed_path or key.startswith(f"{indexed_path}.")
         or (name and (key == named_path or key.startswith(f"{named_path}.")))
@@ -234,8 +235,8 @@ def _constraint_meta(sketch: Any, index: int, con: Any, expr_keys: set[str]) -> 
     return {
         "type": con.Type,
         "name": name,
-        "is_dim": con.Type in _DIMENSIONS,
-        "driving": sketch.getDriving(index),
+        "is_dim": is_dim,
+        "driving": sketch.getDriving(index) if is_dim else False,
         "active": sketch.getActive(index),
         "expr_driven": expr_driven,
     }

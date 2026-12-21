@@ -54,8 +54,9 @@ TOOLS_BY_NAME: dict[str, ToolSpec] = {
                 "geometry": {
                     "type": "string", "enum": ["faces", "edges", "facets"],
                     "description": (
-                        "Original 1-based FaceN/EdgeN handles or read-only mesh facets "
-                        "(object_name required, original index and points with three XYZ vertices in mm)."
+                        "faces/edges query B-Rep solids with original 1-based FaceN/EdgeN handles; facets returns "
+                        "read-only mesh triangle facets for mesh objects only (Mesh::Feature / STL) and must not be "
+                        "used on B-Rep/STEP solids (object_name required, original index and points with three XYZ vertices in mm)."
                     ),
                 },
                 "region": {
