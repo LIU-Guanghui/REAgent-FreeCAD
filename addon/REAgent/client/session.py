@@ -142,8 +142,8 @@ class CadSession:
             raise ConfigError("invalid_model_config", f"Model config file was not found: {cfg}")
         self._reset_state()
         self.config_path = str(cfg) if cfg is not None else None
-        self._init_loop()
         self._session_id = uuid.uuid4().hex[:12]
+        self._init_loop()
         self._persist_session()
         self._store.activate(self._session_id)
         self._store.cleanup(previous_id)
@@ -693,7 +693,7 @@ class CadSession:
                 Message(role="system", text=system_prompt),
                 Message(role="user", text=user_text, attachments=attachments),
             )
-            response = self.model.complete(messages, (), cancel=cancel, on_text=on_text)
+            response = self.model.complete(messages, (), cancel=cancel, on_text=on_text, session_id=self._session_id)
             check_verify_cancelled(cancel)
 
             request = f"{_VERIFY_REVIEW_REQUEST}\n{summary}"
@@ -923,6 +923,7 @@ class CadSession:
             config=self.agent_config,
             snapshot_provider=snapshot,
             task_context_provider=self._task_prompt,
+            session_id=self._session_id,
         )
         if previous is not None:
             loop.load_messages(previous.messages)

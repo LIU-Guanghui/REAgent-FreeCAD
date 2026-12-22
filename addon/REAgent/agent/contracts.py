@@ -13,7 +13,7 @@ class AgentConfig:
     """Step and context-window bounds for an AgentLoop."""
 
     max_steps: int = 100
-    context_window: int = 128000
+    context_window: int = 1000000
 
 
 @dataclass(frozen=True, slots=True)

@@ -47,6 +47,7 @@ class AgentLoop:
         config: AgentConfig | None = None,
         snapshot_provider: Callable[[], str] | None = None,
         task_context_provider: Callable[[], str] | None = None,
+        session_id: str | None = None,
     ) -> None:
         self._model = model
         self.executor = executor
@@ -54,6 +55,7 @@ class AgentLoop:
         self.config = config or AgentConfig()
         self._snapshot_provider = snapshot_provider
         self._task_context_provider = task_context_provider
+        self._session_id = session_id
         self._messages: list[Message] = [Message(role="system", text=system_prompt)] if system_prompt else []
         self._original_goal: str | None = None
         self.usage = Usage()
@@ -137,6 +139,7 @@ class AgentLoop:
             drop_pending_images=overflow,
             cancel=cancel,
             on_warning=lambda msg: self._emit(on_event, "warning", step, {"message": msg}),
+            session_id=self._session_id,
         )
         self._messages = new_msgs
         self.usage = self.usage.add(summary_usage)
@@ -158,7 +161,9 @@ class AgentLoop:
 
         started = time.monotonic()
         try:
-            resp = self._model.complete(self._messages, self._tools, on_text=handle_text, cancel=cancel)
+            resp = self._model.complete(
+                self._messages, self._tools, on_text=handle_text, cancel=cancel, session_id=self._session_id,
+            )
         except ModelError as exc:
             if exc.code != "context_overflow":
                 raise
@@ -168,7 +173,9 @@ class AgentLoop:
             self._emit(on_event, "warning", step, warning_data)
             self.compact(reason="context_overflow", on_event=on_event, cancel=cancel, step=step)
             started = time.monotonic()
-            resp = self._model.complete(self._messages, self._tools, on_text=handle_text, cancel=cancel)
+            resp = self._model.complete(
+                self._messages, self._tools, on_text=handle_text, cancel=cancel, session_id=self._session_id,
+            )
         return resp, _elapsed_ms(started)
 
     def _append_tool_result(

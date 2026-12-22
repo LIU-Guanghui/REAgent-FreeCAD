@@ -300,6 +300,7 @@ class ModelClient(Protocol):
         *,
         on_text: Callable[[str], None] | None = None,
         cancel: threading.Event | None = None,
+        session_id: str | None = None,
     ) -> ModelResponse:
         """Send one completion request and return a complete ModelResponse."""
         ...

@@ -223,6 +223,7 @@ def compact_with_summary(
     drop_pending_images: bool = False,
     cancel: threading.Event | None = None,
     on_warning: Callable[[str], None] | None = None,
+    session_id: str | None = None,
 ) -> tuple[list[Message], Usage]:
     """Stage 2: summarize older history cleanly, reset starting message, and reattach pinned + pending observations."""
     system_msgs = [m for m in messages if m.role == "system"]
@@ -245,7 +246,7 @@ def compact_with_summary(
                 text=f"Summarize the following conversation turns ({reason}):\n\n{transcript}",
             ),
         ]
-        summary_resp = model.complete(summary_prompt, tools=(), cancel=cancel)
+        summary_resp = model.complete(summary_prompt, tools=(), cancel=cancel, session_id=session_id)
         summary_text = summary_resp.message.text.strip()
         if not summary_text:
             raise ModelError("empty_summary", "Model returned an empty context summary")

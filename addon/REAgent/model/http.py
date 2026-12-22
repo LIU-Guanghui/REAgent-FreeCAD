@@ -10,10 +10,14 @@ import time
 from typing import Any, Callable, Iterator, NoReturn
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
+import uuid
 
+from REAgent import __version__
 from REAgent.errors import ModelError
 from REAgent.model.contracts import ModelResponse
 
+_DEFAULT_USER_AGENT = f"REAgent/{__version__}" if __version__ else "REAgent"
 _OVERFLOW_PHRASES = (
     "context_length_exceeded",
     "context length",
@@ -109,6 +113,7 @@ def execute_http_request(
     opener: Any,
     handle_sse: Callable[[Any, Callable[[], None]], ModelResponse],
     handle_json: Callable[[bytes], ModelResponse],
+    session_id: str | None = None,
 ) -> ModelResponse:
     """Execute one model POST with the standard urllib opener by default."""
 
@@ -117,8 +122,19 @@ def execute_http_request(
 
     active_opener = opener if opener is not None else urllib.request.build_opener()
     body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    resolved_headers = dict(headers)
+    present = {key.lower() for key in resolved_headers}
+    if "user-agent" not in present:
+        resolved_headers["User-Agent"] = _DEFAULT_USER_AGENT
+    parsed = urlsplit(url)
+    if (
+        parsed.hostname == "opencode.ai"
+        and parsed.path.startswith("/inference/go/")
+        and "x-opencode-session" not in present
+    ):
+        resolved_headers["x-opencode-session"] = f"ses_{session_id or uuid.uuid4().hex[:12]}"
     request = urllib.request.Request(url, data=body, method="POST")
-    for key, value in headers.items():
+    for key, value in resolved_headers.items():
         if key.lower() in _UNREDIRECTED_HEADERS:
             request.add_unredirected_header(key, value)
         else:

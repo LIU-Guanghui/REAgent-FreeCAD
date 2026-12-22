@@ -139,6 +139,7 @@ class AnthropicClient:
         *,
         on_text: Callable[[str], None] | None = None,
         cancel: threading.Event | None = None,
+        session_id: str | None = None,
     ) -> ModelResponse:
         """Execute one completion request against an Anthropic Messages endpoint."""
 
@@ -159,6 +160,7 @@ class AnthropicClient:
             opener=self._opener,
             handle_sse=lambda resp, on_event: self._parse_sse(resp, on_text=on_text, cancel=cancel, mark_started=on_event),
             handle_json=lambda raw: self._parse_json(raw, on_text=on_text),
+            session_id=session_id,
         )
 
     def _parse_sse(
