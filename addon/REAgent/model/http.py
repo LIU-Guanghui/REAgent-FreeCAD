@@ -29,7 +29,7 @@ _OVERFLOW_PHRASES = (
     "exceeds the context window",
 )
 _UNREDIRECTED_HEADERS = frozenset({"authorization", "x-api-key"})
-_TRANSPORT_RETRY_DELAYS = (0.5, 1.5)
+_TRANSPORT_RETRY_DELAYS = (1.0, 3.0, 8.0)
 
 
 def extract_error_message(body_text: str) -> str:

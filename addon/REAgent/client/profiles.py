@@ -238,7 +238,7 @@ def build_profile_client(
         max_tokens=profile.max_tokens,
         temperature=profile.temperature,
         reasoning_effort=profile.reasoning_effort,
-        timeout=profile.timeout if profile.timeout is not None else 120.0,
+        **({"timeout": profile.timeout} if profile.timeout is not None else {}),
         enable_cache=profile.enable_cache if profile.enable_cache is not None else True,
         extra_headers=profile.extra_headers or {},
     )

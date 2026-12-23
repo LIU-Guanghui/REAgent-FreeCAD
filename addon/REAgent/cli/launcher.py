@@ -188,6 +188,7 @@ def launch_instances(
                     **os.environ,
                     "REAGENT_BOOTSTRAP_ROLE": name,
                     "REAGENT_CLI_MANAGED": "1",
+                    "REAGENT_USER_CFG_DIR": str(temp_dir),
                 }
                 proc = popen_fn([str(exe), "--user-cfg", str(cfg_path)], env=env)
                 spawned[temp_dir] = proc
@@ -257,6 +258,10 @@ def stop_instances(
             raise CadError("stop_timeout", f"{name.title()} bridge port {client.port} stayed open after host_stop")
         if quit_app and not _wait_process_exit(ping["process_id"], _STOP_TIMEOUT):
             raise CadError("quit_timeout", f"{name.title()} FreeCAD process pid={ping['process_id']} did not exit within {_STOP_TIMEOUT}s")
+        if quit_app and (user_cfg_dir := ping.get("user_cfg_dir")):
+            path = Path(user_cfg_dir)
+            if path.name.startswith(f"reagent_{name}_") and (path / "user.cfg").is_file():
+                shutil.rmtree(path, ignore_errors=True)
         results[name] = {"status": "stopped", "process_exited": True if quit_app else None}
 
     return {"session_released": True, "quit_requested": quit_app, "roles": results}

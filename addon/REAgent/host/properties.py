@@ -228,13 +228,16 @@ def object_bbox(obj: Any) -> dict[str, Any] | None:
     """Return the millimeter bounding box for a Shape or Mesh object."""
     shape = getattr(obj, "Shape", None)
     if shape is not None and not shape.isNull():
-        return shape_tight_bbox(shape)
-    mesh = getattr(obj, "Mesh", None)
-    if mesh is not None and (facets := mesh.CountFacets) > 0:
+        summary = shape_tight_bbox(shape)
+    else:
+        mesh = getattr(obj, "Mesh", None)
+        if mesh is None or (facets := mesh.CountFacets) <= 0:
+            return None
         summary = _bbox_summary(mesh.BoundBox)
         summary["facets"] = facets
-        return summary
-    return None
+    if any(not math.isfinite(v) or abs(v) >= 1e20 for key in ("min", "max") for v in summary[key]):
+        return None
+    return summary
 
 
 def _bbox_summary(bb: Any) -> dict[str, Any]:

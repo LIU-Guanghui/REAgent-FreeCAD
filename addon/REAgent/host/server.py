@@ -171,6 +171,7 @@ class BridgeServer:
             "instance_id": self.instance_id,
             "process_id": os.getpid(),
             "cli_managed": os.environ.get("REAGENT_CLI_MANAGED") == "1",
+            "user_cfg_dir": os.environ.get("REAGENT_USER_CFG_DIR") or None,
             "addon_path": os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
             "host": HOST,
             "port": self.port,

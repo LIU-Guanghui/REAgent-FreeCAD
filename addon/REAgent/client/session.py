@@ -359,8 +359,8 @@ class CadSession:
                 if text or tool_calls:
                     self._journal.record(
                         "assistant", text or f"Requested {', '.join(tool_calls)}", step=step,
-                        duration_ms=duration_ms, retries=data.get("retries"), tool_calls=tool_calls,
-                        max_summary_len=800,
+                        duration_ms=duration_ms, retries=data.get("retries"), usage=data.get("usage"),
+                        tool_calls=tool_calls, max_summary_len=800,
                     )
             elif kind == "tool_end" and (stage := data.get("stage")) in ("parse", "skipped"):
                 name, err = data["name"], data["error"]

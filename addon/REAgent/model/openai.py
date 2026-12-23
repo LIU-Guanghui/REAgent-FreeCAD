@@ -203,7 +203,6 @@ class OpenAIClient:
         finish_reason: str | None = None
         raw_usage: dict[str, Any] | None = None
         for raw_data in iter_sse_events(resp, cancel=cancel):
-            mark_started()
             if raw_data == "[DONE]":
                 break
             try:
@@ -246,6 +245,8 @@ class OpenAIClient:
                 raise ModelError("invalid_stream", "OpenAI SSE tool_calls must be a list")
             for frag in tc_frags:
                 _merge_tool_fragment(frag, calls)
+            if text_parts or reasoning_parts or msg_extra is not None or calls or finish_reason is not None:
+                mark_started()
 
         else:
             raise ModelError("incomplete_stream", "OpenAI SSE stream ended without [DONE] marker")

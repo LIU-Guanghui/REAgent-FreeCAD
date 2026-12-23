@@ -176,7 +176,6 @@ class AnthropicClient:
         stop_reason: str | None = None
         raw_usage: dict[str, Any] = {}
         for raw_data in iter_sse_events(resp, cancel=cancel):
-            mark_started()
             try:
                 value = json.loads(raw_data)
             except json.JSONDecodeError as exc:
@@ -253,6 +252,8 @@ class AnthropicClient:
                 if opened_index is None:
                     return self._finalize_turn(blocks=blocks, stop_reason=stop_reason, raw_usage=raw_usage)
                 break
+            if blocks or stop_reason is not None:
+                mark_started()
 
         raise ModelError("incomplete_stream", "Anthropic SSE stream ended before clean message_stop")
 

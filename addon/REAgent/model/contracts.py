@@ -276,7 +276,7 @@ class ModelConfig:
     max_tokens: int | None = None
     temperature: float | None = None
     reasoning_effort: str | None = None
-    timeout: float = 120.0
+    timeout: float = 300.0
     enable_cache: bool = True
     extra_headers: dict[str, str] = field(default_factory=dict)
 
