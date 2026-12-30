@@ -158,7 +158,7 @@ class AnthropicClient:
             timeout=self.config.timeout,
             cancel=cancel,
             opener=self._opener,
-            handle_sse=lambda resp, on_event: self._parse_sse(resp, on_text=on_text, cancel=cancel, mark_started=on_event),
+            handle_sse=lambda resp: self._parse_sse(resp, on_text=on_text, cancel=cancel),
             handle_json=lambda raw: self._parse_json(raw, on_text=on_text),
             session_id=session_id,
         )
@@ -169,7 +169,6 @@ class AnthropicClient:
         *,
         on_text: Callable[[str], None] | None,
         cancel: threading.Event | None,
-        mark_started: Callable[[], None],
     ) -> ModelResponse:
         opened_index: int | None = None
         blocks: list[dict[str, Any]] = []
@@ -252,8 +251,6 @@ class AnthropicClient:
                 if opened_index is None:
                     return self._finalize_turn(blocks=blocks, stop_reason=stop_reason, raw_usage=raw_usage)
                 break
-            if blocks or stop_reason is not None:
-                mark_started()
 
         raise ModelError("incomplete_stream", "Anthropic SSE stream ended before clean message_stop")
 

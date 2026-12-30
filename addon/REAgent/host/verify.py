@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from itertools import accumulate, product
 from math import ceil, dist, floor, hypot, inf, prod, sqrt
 import os
+from types import SimpleNamespace
 from typing import Any, Callable, Iterator, Sequence
 
 from REAgent.errors import ProtocolError
@@ -20,6 +21,8 @@ _Cell = tuple[int, int, int]
 _Distances = list[tuple[_Point, float]]
 _SAMPLE_COUNT = 700
 _STATUSES = ("pass", "warn", "needs_review", "fail")
+_STEP_CUT_MAX_FACES = 400
+_STEP_SHAPE_CACHE: tuple[tuple[str, int, int], Any] | None = None
 
 
 def _point(vector: Any) -> _Point:
@@ -79,6 +82,7 @@ def _health(doc: Any, info: dict[str, Any]) -> dict[str, Any]:
             "constraint_count": len(sketch.Constraints),
             "geometry_count": len(sketch.Geometry),
             "has_error": sketch.Name in error_names,
+            "dof": int(sketch.DoF),
         }
         for sketch in doc.Objects if sketch.TypeId == "Sketcher::SketchObject"
     ]
@@ -360,23 +364,92 @@ def _residual_regions(shape: Any, threshold: float) -> list[dict[str, Any]]:
     ]
 
 
+def _cached_step_shape(source_path: str) -> Any:
+    global _STEP_SHAPE_CACHE
+    absolute = os.path.abspath(source_path)
+    stat = os.stat(absolute)
+    key = (absolute, stat.st_mtime_ns, stat.st_size)
+    if _STEP_SHAPE_CACHE is None or _STEP_SHAPE_CACHE[0] != key:
+        _STEP_SHAPE_CACHE = key, load_step_shape(source_path)
+    return _STEP_SHAPE_CACHE[1]
+
+
+def _grid_bbox(summary: dict[str, Any]) -> Any:
+    low, high = summary["min"], summary["max"]
+    return SimpleNamespace(
+        XMin=low[0], YMin=low[1], ZMin=low[2],
+        XMax=high[0], YMax=high[1], ZMax=high[2],
+    )
+
+
+def _compare_step_surface_sampling(
+    source: Any,
+    shape: Any,
+    source_bbox: dict[str, Any],
+    target: dict[str, Any],
+    comparison: dict[str, Any],
+    *,
+    fallback_reason: str,
+) -> str:
+    diagonal = hypot(*source_bbox["size_mm"])
+    tol_mm = max(0.1, 0.005 * diagonal)
+    try:
+        source_triangles = _triangles(*source.copy().tessellate(tol_mm / 4))
+        target_triangles = _triangles(*shape.copy().tessellate(tol_mm / 4))
+        source_samples = _surface_samples(source_triangles)
+        target_samples = _surface_samples(target_triangles)
+    except Exception:
+        source_samples = target_samples = []
+    if not source_samples or not target_samples:
+        comparison.update(
+            method="none", skipped_reason="surface_sampling_failed", fallback_reason=fallback_reason,
+        )
+        return "needs_review"
+
+    source_grid = _TriangleGrid(source_triangles, _grid_bbox(source_bbox))
+    target_grid = _TriangleGrid(target_triangles, _grid_bbox(target["bbox"]))
+    forward = _measure(source_samples, target_grid.distance)
+    reverse = _measure(target_samples, source_grid.distance)
+    comparison.update(method="surface_sampling", tol_mm=tol_mm, fallback_reason=fallback_reason)
+    _set_distance_metrics(comparison, forward, reverse)
+    comparison["hotspots"] = _hotspots(forward, reverse, tol_mm)
+
+    volume_diff = comparison.get("volume_diff_pct")
+    if comparison["worst_p95_mm"] > 2.5 * tol_mm or (volume_diff is not None and volume_diff > 5.0):
+        return "fail"
+    if (
+        comparison["worst_p95_mm"] <= tol_mm
+        and comparison["worst_within_tol_ratio"] >= 0.95
+        and (volume_diff is None or volume_diff <= 1.0)
+        and max(comparison["bbox_size_diff_mm"]) <= max(0.2, 0.005 * diagonal)
+    ):
+        return "pass"
+    return "warn"
+
+
 def _compare_step(source_path: str, shape: Any, target: dict[str, Any], comparison: dict[str, Any]) -> str:
-    source = load_step_shape(source_path)
+    source = _cached_step_shape(source_path)
     source_bbox = shape_tight_bbox(source)
     source_volume, target_volume = source.Volume, target["volume_mm3"]
+    source_faces, target_faces = len(source.Faces), len(shape.Faces)
     comparison.update(
         _comparison_bbox(source_bbox, target["bbox"]),
+        source_faces=source_faces, target_faces=target_faces,
         source_volume_mm3=source_volume, target_volume_mm3=target_volume,
     )
     if (volume_diff := _volume_diff_pct(source_volume, target_volume)) is not None:
         comparison["volume_diff_pct"] = volume_diff
+    if source_faces + target_faces > _STEP_CUT_MAX_FACES:
+        return _compare_step_surface_sampling(
+            source, shape, source_bbox, target, comparison, fallback_reason="high_face_count",
+        )
     try:
         cuts = _step_cuts(source, shape, source_volume, target_volume)
     except Exception as exc:
-        comparison.update(
-            method="none", skipped_reason="boolean_cut_failed", error=str(exc).strip()[:240] or type(exc).__name__,
+        reason = str(exc).strip()[:160] or type(exc).__name__
+        return _compare_step_surface_sampling(
+            source, shape, source_bbox, target, comparison, fallback_reason=f"boolean_cut_failed: {reason}",
         )
-        return "needs_review"
 
     threshold = max(1e-3, 1e-4 * source_volume)
     comparison.update(
@@ -468,7 +541,8 @@ def _source_comparison(
         else:
             comparison["skipped_reason"] = "invalid_target_brep"
         checks.append(_check("geometry_match", status, f"STEP geometry match: {status}", method=comparison["method"],
-                             iou=comparison.get("iou"), reason=comparison.get("skipped_reason")))
+                             iou=comparison.get("iou"), worst_p95_mm=comparison.get("worst_p95_mm"),
+                             fallback_reason=comparison.get("fallback_reason"), reason=comparison.get("skipped_reason")))
     else:
         status, watertight = _compare_stl(source_path, shape, target, comparison)
         checks.append(_check("mesh_deviation", status, f"STL surface deviation: {status}", method=comparison["method"],
@@ -508,7 +582,8 @@ def cad_verify(
                parametric_editable=health["parametric_editable"], warnings=feature_warnings),
         _check("sketch_constraints", "warn" if underconstrained else "pass",
                "Some sketches are underconstrained" if underconstrained else "No underconstrained sketches",
-               sketches=underconstrained),
+               sketches=underconstrained,
+               sketch_dofs={sketch["name"]: sketch["dof"] for sketch in health["sketches"] if not sketch["fully_constrained"]}),
     ]
     comparison = _source_comparison(workflow, source_path, shape, target, checks)
     return {

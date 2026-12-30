@@ -13,6 +13,7 @@ from typing import Any, Sequence
 
 from REAgent.agent.contracts import ToolExecutor
 from REAgent.client.bridge import BridgeClient
+from REAgent.client.calc import CALC_TOOL_NAME, evaluate_calc
 from REAgent.client.journal import SessionJournal, sanitize_text
 from REAgent.errors import CadError, ModelError, ProtocolError, REAgentError
 from REAgent.model.contracts import Attachment, ToolCall, ToolResult
@@ -137,12 +138,22 @@ def summarize_tool_event(
     res = result or {}
     details: dict[str, Any] = {"workspace": workspace}
     name, object_name = args.get("name"), args.get("object_name")
+    deleted = res.get("deleted")
+    if isinstance(deleted, list):
+        batch_objects = [item for item in deleted if isinstance(item, str)]
+    elif isinstance(args.get("names"), list):
+        batch_objects = [item for item in args["names"] if isinstance(item, str)]
+    else:
+        batch_objects = None
     obj_name = (
-        res.get("deleted") or res.get("name")
+        (deleted if isinstance(deleted, str) else "")
+        or (res.get("name") if isinstance(res.get("name"), str) else "")
         or (name if isinstance(name, str) else "")
         or (object_name if isinstance(object_name, str) else "")
     )
-    if obj_name:
+    if batch_objects is not None:
+        details["objects"] = batch_objects
+    elif obj_name:
         details["object"] = obj_name
     raw_intent = args.get("intent")
     intent = sanitize_text(raw_intent, 160) if isinstance(raw_intent, str) else ""
@@ -156,6 +167,10 @@ def summarize_tool_event(
     if "geometry" in res:
         details["geometry"] = res["geometry"]
     parts: list[str] = []
+    if tool == CALC_TOOL_NAME and isinstance(args.get("expressions"), list):
+        expression_count = len(args["expressions"])
+        details["expression_count"] = expression_count
+        parts.append(f"{expression_count} expressions")
     for key in ("mode", "view", "action"):
         value = res.get(key) or args.get(key)
         if value:
@@ -182,11 +197,25 @@ def summarize_tool_event(
         if failed:
             details["failed_checks"] = failed
             parts.append(f"issues={','.join(failed)}")
+        sketch_dofs = next((
+            check["details"]["sketch_dofs"]
+            for check in checks
+            if isinstance(check.get("details"), dict) and check["details"].get("sketch_dofs")
+        ), None)
+        if sketch_dofs:
+            details["sketch_dofs"] = sketch_dofs
+            labels = [f"{name} (dof={dof})" for name, dof in list(sketch_dofs.items())[:5]]
+            if len(sketch_dofs) > 5:
+                labels.append(f"+{len(sketch_dofs) - 5} more")
+            parts.append(f"sketch_dofs={', '.join(labels)}")
     comparison = res.get("comparison")
     if isinstance(comparison, dict):
         comp = {
             key: round(value, 4) if isinstance(value, (int, float)) else value
-            for key in ("iou", "volume_diff_pct", "missing_volume_mm3", "extra_volume_mm3", "worst_p95_mm", "skipped_reason")
+            for key in (
+                "iou", "volume_diff_pct", "missing_volume_mm3", "extra_volume_mm3",
+                "worst_p95_mm", "skipped_reason", "fallback_reason",
+            )
             if (value := comparison.get(key)) is not None
         }
         if comp:
@@ -197,6 +226,8 @@ def summarize_tool_event(
                 parts.append(f"p95={comp['worst_p95_mm']}mm")
             if "skipped_reason" in comp:
                 parts.append(f"skipped={comp['skipped_reason']}")
+            if "fallback_reason" in comp:
+                parts.append(f"fallback={comp['fallback_reason']}")
     if isinstance(res.get("items"), list):
         details["returned"] = len(res["items"])
     offset = args.get("offset")
@@ -214,7 +245,10 @@ def summarize_tool_event(
         details["files"] = list(saved_files)
         parts.append(f"files={','.join(saved_files)}")
 
-    target_tag = f"{workspace}:{obj_name}" if obj_name else workspace
+    if batch_objects is not None:
+        target_tag = f"{workspace}:{len(batch_objects)} objects" if batch_objects else workspace
+    else:
+        target_tag = f"{workspace}:{obj_name}" if obj_name else workspace
     suffix = f" ({', '.join(parts)})" if parts else ""
     goal = f" — {intent}" if intent else ""
     return f"{tool} [{target_tag}]{suffix}{goal}", details
@@ -301,6 +335,10 @@ class CadToolExecutor(ToolExecutor):
         """Route a tool call and stop the turn only when a write outcome is unknown."""
         started = time.monotonic()
         try:
+            if call.name == CALC_TOOL_NAME:
+                result = evaluate_calc(call.arguments)
+                self._record_tool(call, call.arguments, workspace="local", started=started, result=result)
+                return ToolResult(call_id=call.id, name=call.name, content=json.dumps(result, ensure_ascii=False))
             args = normalize_tool_args(call.name, call.arguments)
         except REAgentError as exc:
             if self.journal is not None:

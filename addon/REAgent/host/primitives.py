@@ -15,7 +15,12 @@ from REAgent.host.properties import (
     select_primary_shape,
     shape_tight_bbox,
 )
-from REAgent.host.sketch import build_sketch, inspect_sketch_constraints, update_sketch_constraints
+from REAgent.host.sketch import (
+    build_sketch,
+    inspect_sketch_constraints,
+    sketch_diagnostics,
+    update_sketch_constraints,
+)
 from REAgent.protocol import SessionBinding
 from REAgent.tools import has_topology_subelements
 
@@ -233,6 +238,7 @@ def cad_inspect(
     }
     if obj.TypeId == "Sketcher::SketchObject":
         out["constraints"] = inspect_sketch_constraints(obj)
+        out.update(sketch_diagnostics(obj))
     bbox = object_bbox(obj)
     if bbox is not None:
         out["bbox"] = bbox
@@ -315,10 +321,11 @@ def cad_sketch(
     external_geometry: list[Any] | None = None,
     update_constraints: list[dict[str, Any]] | None = None,
     parent: str | None = None,
+    replace: bool = False,
     rev: str | None = None,
     intent: str = "",
 ) -> dict[str, Any]:
-    """Create a constrained sketch or update its dimensions in one transaction."""
+    """Create, redefine in place, or update dimensions of a constrained sketch in one transaction."""
     doc = session.document
     if update_constraints is not None:
         _require_valid_rev(session, None, rev)
@@ -336,29 +343,48 @@ def cad_sketch(
     def run() -> dict[str, Any]:
         return build_sketch(
             doc,
-            _body_for(doc, parent),
+            None if replace else _body_for(doc, parent),
             name,
             support=support,
             geometry=geometry,
             constraints=constraints,
             external_geometry=external_geometry,
+            replace=replace,
         )
 
-    return _run_transaction(session, intent or f"Sketch {name}", run)
+    label = f"Replace sketch {name}" if replace else f"Sketch {name}"
+    return _run_transaction(session, intent or label, run)
 
 
-def cad_delete(session: SessionState, *, name: str, rev: str | None = None, intent: str = "") -> dict[str, Any]:
-    """Delete an object inside one native transaction."""
+def cad_delete(
+    session: SessionState,
+    *,
+    name: str | None = None,
+    names: list[str] | None = None,
+    rev: str | None = None,
+    intent: str = "",
+) -> dict[str, Any]:
+    """Delete one object or a batch of objects inside one native transaction."""
     _require_valid_rev(session, None, rev)
     doc = session.document
-    obj = resolve_object(doc, name)
+    targets = [name] if name is not None else list(dict.fromkeys(names or []))
+    resolved = [resolve_object(doc, target) for target in targets]
+    obj_type = resolved[0].TypeId if name is not None else ""
 
     def run() -> dict[str, Any]:
-        result = {"deleted": name, "type": obj.TypeId}
-        doc.removeObject(obj.Name)
-        return result
+        for target in targets:
+            obj = doc.getObject(target)
+            if obj is None:
+                continue
+            if obj.TypeId == "PartDesign::Body":
+                obj.removeObjectsFromDocument()
+            doc.removeObject(obj.Name)
+        if name is not None:
+            return {"deleted": name, "type": obj_type}
+        return {"deleted": targets, "count": len(targets)}
 
-    return _run_transaction(session, intent or f"Delete {name}", run)
+    label = f"Delete {name}" if name is not None else f"Delete {len(targets)} objects"
+    return _run_transaction(session, intent or label, run)
 
 
 def cad_history(session: SessionState, *, action: str) -> dict[str, Any]:

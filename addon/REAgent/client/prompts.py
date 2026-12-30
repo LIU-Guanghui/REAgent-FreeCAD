@@ -152,9 +152,12 @@ def format_verify_summary(report: dict[str, Any]) -> str:
     detail_keys = {"document_errors": "objects", "sketch_constraints": "sketches", "feature_tree": "warnings"}
     for row in checks:
         line = f"- {row['id']} [{row['status'].upper()}] {row['summary']}"
+        details = row.get("details", {})
         key = detail_keys.get(row["id"])
-        if key and (items := row.get("details", {}).get(key)):
-            names = ", ".join(items[:5])
+        if key and (items := details.get(key)):
+            dofs = details.get("sketch_dofs") or {}
+            labels = [f"{name} (dof={dofs[name]})" if name in dofs else name for name in items[:5]]
+            names = ", ".join(labels)
             if len(items) > 5:
                 names += f"; +{len(items) - 5} more, {len(items)} total"
             line += f" ({names})"
@@ -190,6 +193,8 @@ def format_verify_summary(report: dict[str, Any]) -> str:
             metrics.append(f"watertight {'yes' if watertight else 'no'}")
         if reason := comparison.get("skipped_reason"):
             metrics.append(f"skipped: {reason}")
+        if fallback := comparison.get("fallback_reason"):
+            metrics.append(f"fallback: {fallback}")
         lines.append("Comparison: " + " | ".join(metrics))
         for key, label in (("missing_regions", "MISSING"), ("extra_regions", "EXTRA")):
             for region in comparison.get(key) or ():

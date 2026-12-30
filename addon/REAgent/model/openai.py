@@ -183,7 +183,7 @@ class OpenAIClient:
             timeout=self.config.timeout,
             cancel=cancel,
             opener=self._opener,
-            handle_sse=lambda resp, on_event: self._parse_sse(resp, on_text=on_text, cancel=cancel, mark_started=on_event),
+            handle_sse=lambda resp: self._parse_sse(resp, on_text=on_text, cancel=cancel),
             handle_json=lambda raw: self._parse_json(raw, on_text=on_text),
             session_id=session_id,
         )
@@ -194,7 +194,6 @@ class OpenAIClient:
         *,
         on_text: Callable[[str], None] | None,
         cancel: threading.Event | None,
-        mark_started: Callable[[], None],
     ) -> ModelResponse:
         text_parts: list[str] = []
         reasoning_parts: list[str] = []
@@ -202,8 +201,10 @@ class OpenAIClient:
         calls: dict[int, dict[str, Any]] = {}
         finish_reason: str | None = None
         raw_usage: dict[str, Any] | None = None
+        saw_done = False
         for raw_data in iter_sse_events(resp, cancel=cancel):
             if raw_data == "[DONE]":
+                saw_done = True
                 break
             try:
                 chunk = json.loads(raw_data)
@@ -245,11 +246,19 @@ class OpenAIClient:
                 raise ModelError("invalid_stream", "OpenAI SSE tool_calls must be a list")
             for frag in tc_frags:
                 _merge_tool_fragment(frag, calls)
-            if text_parts or reasoning_parts or msg_extra is not None or calls or finish_reason is not None:
-                mark_started()
 
-        else:
-            raise ModelError("incomplete_stream", "OpenAI SSE stream ended without [DONE] marker")
+        if not saw_done:
+            calls_complete = all(
+                isinstance(call["id"], str)
+                and call["id"]
+                and isinstance(call["name"], str)
+                and call["name"]
+                and call["arg_type_error"] is None
+                and parse_tool_arguments(call["arguments"])[1] is None
+                for call in calls.values()
+            )
+            if finish_reason not in ("stop", "tool_calls") or not calls_complete:
+                raise ModelError("incomplete_stream", "OpenAI SSE stream ended without [DONE] marker")
         return self._finalize_turn(
             text="".join(text_parts),
             reasoning="".join(reasoning_parts),

@@ -14,6 +14,7 @@ import uuid
 from REAgent.agent.contracts import AgentConfig, AgentEvent, AgentResult
 from REAgent.agent.loop import AgentLoop
 from REAgent.client.bridge import BridgeClient
+from REAgent.client.calc import CALC_TOOL_NAME, CALC_TOOL_SPEC
 from REAgent.client.executor import (
     CadToolExecutor,
     NoOpToolExecutor,
@@ -910,7 +911,9 @@ class CadSession:
                 renders_dir=self.session_dir / "renders" if self.session_dir is not None else None,
                 journal=self._journal,
             )
-            tools = tuple(ToolDef(name, spec.description, spec.input_schema) for name, spec in TOOLS_BY_NAME.items())
+            tools = tuple(
+                ToolDef(name, spec.description, spec.input_schema) for name, spec in TOOLS_BY_NAME.items()
+            ) + (ToolDef(CALC_TOOL_NAME, CALC_TOOL_SPEC.description, CALC_TOOL_SPEC.input_schema),)
             snapshot = self._snapshot_provider
         else:
             executor = NoOpToolExecutor()

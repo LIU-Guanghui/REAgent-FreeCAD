@@ -135,21 +135,48 @@ TOOLS_BY_NAME: dict[str, ToolSpec] = {
         },
     ),
     "cad_sketch": ToolSpec(
-        description="Create a constrained Sketch or update existing sketch driving constraints in one transaction.",
+        description=(
+            "Create, redefine in place (replace=true), or update driving constraints on a Sketch in one transaction; "
+            "supports line, circle, arc, ellipse, ellipse_arc, point, and bspline, and returns solve_status, dof, "
+            "and 0-based constraint diagnostics."
+        ),
         input_schema={
             "type": "object",
             "properties": {
                 "name": {"type": "string"},
-                "support": {"description": "Origin plane name, object name, or {object, subelements}."},
-                "geometry": {"type": "array", "items": {"type": "object"}},
-                "constraints": {"type": "array", "items": {"type": "object"}},
+                "support": {
+                    "description": (
+                        "Origin plane, object name, or {object, subelements}; required on create, "
+                        "optional with replace=true to keep current attachment."
+                    ),
+                },
+                "geometry": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                    "description": (
+                        "Items with unique 'id' and 'kind' (line, circle, arc, ellipse, ellipse_arc, point, bspline); "
+                        "see sketch reference for fields."
+                    ),
+                },
+                "constraints": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                    "description": "Constraint items referencing geometry IDs; required on create and replace.",
+                },
                 "external_geometry": {"type": "array"},
                 "update_constraints": {
                     "type": "array",
                     "items": {"type": "object"},
                     "description": "In-place update list of {index, value} for existing sketch driving constraints.",
                 },
-                "parent": {"type": "string"},
+                "replace": {
+                    "type": "boolean",
+                    "description": (
+                        "Redefine an existing Sketcher::SketchObject in place while preserving downstream Profile links; "
+                        "cannot combine with update_constraints or parent."
+                    ),
+                },
+                "parent": {"type": "string", "description": "Body for a new sketch; incompatible with replace=true."},
                 "rev": _REV_PROP,
                 "intent": {"type": "string"},
             },
@@ -158,15 +185,23 @@ TOOLS_BY_NAME: dict[str, ToolSpec] = {
         },
     ),
     "cad_delete": ToolSpec(
-        description="Delete an object from the active Target document in one transaction.",
+        description=(
+            "Delete one object (name) or multiple objects (names) in one transaction; "
+            "deleting a PartDesign::Body cascades to its members."
+        ),
         input_schema={
             "type": "object",
             "properties": {
                 "name": {"type": "string"},
+                "names": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 1,
+                    "description": "Batch object names; mutually exclusive with name.",
+                },
                 "rev": _REV_PROP,
                 "intent": {"type": "string"},
             },
-            "required": ["name"],
             "additionalProperties": False,
         },
     ),
@@ -300,11 +335,25 @@ def normalize_tool_args(name: str, args: Any) -> dict[str, Any]:
             raise ProtocolError("invalid_tool_args", f"Field '{field}' must be list, got {type(val).__name__}")
         elif ftype == "integer" and type(val) is not int:
             raise ProtocolError("invalid_tool_args", f"Field '{field}' must be int, got {type(val).__name__}")
+        elif ftype == "boolean" and not isinstance(val, bool):
+            raise ProtocolError("invalid_tool_args", f"Field '{field}' must be bool, got {type(val).__name__}")
         elif ftype == "string":
             if not isinstance(val, str):
                 raise ProtocolError("invalid_tool_args", f"Field '{field}' must be str, got {type(val).__name__}")
             if "enum" in fschema and val not in fschema["enum"]:
                 raise ProtocolError("invalid_tool_args", f"Field '{field}' must be one of {fschema['enum']}, got {val!r}")
+
+    if name == "cad_delete":
+        has_name, has_names = "name" in out, "names" in out
+        if has_name == has_names:
+            raise ProtocolError("invalid_tool_args", "cad_delete requires exactly one of 'name' or 'names'")
+        if has_name:
+            if not out["name"].strip():
+                raise ProtocolError("invalid_tool_args", "cad_delete 'name' must be a non-empty string")
+        else:
+            names = out["names"]
+            if not names or any(not isinstance(item, str) or not item.strip() for item in names):
+                raise ProtocolError("invalid_tool_args", "cad_delete 'names' must be a non-empty list of non-empty strings")
 
     if name == "cad_inspect":
         has_region = "region" in out
@@ -325,7 +374,10 @@ def normalize_tool_args(name: str, args: Any) -> dict[str, Any]:
         raise ProtocolError("invalid_tool_args", "HLR projection is only supported on the target workspace")
 
     if name == "cad_sketch":
+        replace = out.get("replace") is True
         if "update_constraints" in out:
+            if replace:
+                raise ProtocolError("invalid_tool_args", "cad_sketch 'replace' cannot be combined with 'update_constraints'")
             forbidden = [k for k in ("support", "geometry", "constraints", "external_geometry", "parent") if k in out]
             if forbidden:
                 raise ProtocolError("invalid_tool_args", f"cad_sketch 'update_constraints' cannot be combined with {', '.join(forbidden)}")
@@ -336,7 +388,10 @@ def normalize_tool_args(name: str, args: Any) -> dict[str, Any]:
                 if not isinstance(item, dict) or type(item.get("index")) is not int:
                     raise ProtocolError("invalid_tool_args", "Each update_constraints entry requires integer 'index'")
         else:
-            for req in ("support", "geometry", "constraints"):
+            if replace and "parent" in out:
+                raise ProtocolError("invalid_tool_args", "cad_sketch 'replace' cannot be combined with 'parent'")
+            required = ("geometry", "constraints") if replace else ("support", "geometry", "constraints")
+            for req in required:
                 if req not in out:
                     raise ProtocolError("invalid_tool_args", f"Missing required parameter '{req}' for '{name}'")
 

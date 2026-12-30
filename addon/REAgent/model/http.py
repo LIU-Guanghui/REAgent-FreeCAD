@@ -30,6 +30,8 @@ _OVERFLOW_PHRASES = (
 )
 _UNREDIRECTED_HEADERS = frozenset({"authorization", "x-api-key"})
 _TRANSPORT_RETRY_DELAYS = (1.0, 3.0, 8.0)
+_RETRYABLE_MODEL_ERRORS = frozenset({"incomplete_stream", "stream_error", "rate_limit", "server_error", "transport_error"})
+_SSE_IDLE_TIMEOUT = 45.0
 
 
 def extract_error_message(body_text: str) -> str:
@@ -78,6 +80,14 @@ def raise_response_error(raw_error: Any, body_text: str) -> NoReturn:
     raise ModelError("stream_error", str(classified), details=details)
 
 
+def _set_response_timeout(resp: Any, seconds: float) -> None:
+    """Apply a read timeout to the underlying socket of an open HTTP response."""
+
+    sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
+    if sock is not None and hasattr(sock, "settimeout"):
+        sock.settimeout(seconds)
+
+
 def iter_sse_events(resp: Any, *, cancel: threading.Event | None = None) -> Iterator[str]:
     """Yield joined data lines only after the blank line ending their SSE frame."""
 
@@ -111,7 +121,7 @@ def execute_http_request(
     timeout: float,
     cancel: threading.Event | None,
     opener: Any,
-    handle_sse: Callable[[Any, Callable[[], None]], ModelResponse],
+    handle_sse: Callable[[Any], ModelResponse],
     handle_json: Callable[[bytes], ModelResponse],
     session_id: str | None = None,
 ) -> ModelResponse:
@@ -140,26 +150,19 @@ def execute_http_request(
         else:
             request.add_header(key, value)
 
-    event_emitted = False
-
-    def mark_started() -> None:
-        nonlocal event_emitted
-        event_emitted = True
-
     for attempt in range(len(_TRANSPORT_RETRY_DELAYS) + 1):
-        event_emitted = False
         try:
             try:
                 with active_opener.open(request, timeout=timeout) as resp:
                     if cancel is not None and cancel.is_set():
                         raise ModelError("cancelled", "Model request cancelled")
                     if "text/event-stream" in resp.headers.get("Content-Type", "").lower():
-                        result = handle_sse(resp, mark_started)
+                        _set_response_timeout(resp, min(timeout, _SSE_IDLE_TIMEOUT))
+                        result = handle_sse(resp)
                     else:
                         raw_body = resp.read()
                         if cancel is not None and cancel.is_set():
                             raise ModelError("cancelled", "Model request cancelled after response read")
-                        mark_started()
                         result = handle_json(raw_body)
                     if cancel is not None and cancel.is_set():
                         raise ModelError("cancelled", "Model request cancelled before publishing response")
@@ -180,18 +183,26 @@ def execute_http_request(
             except (OSError, http.client.HTTPException) as exc:
                 if cancel is not None and cancel.is_set():
                     raise ModelError("cancelled", "Model request cancelled") from None
-                if event_emitted:
-                    raise ModelError("stream_error", f"Network error during model response stream: {exc}") from None
-                if attempt < len(_TRANSPORT_RETRY_DELAYS):
-                    delay = _TRANSPORT_RETRY_DELAYS[attempt]
-                    if cancel is not None:
-                        if cancel.wait(delay):
-                            raise ModelError("cancelled", "Model request cancelled") from None
-                    else:
-                        time.sleep(delay)
-                    continue
-                raise ModelError("transport_error", f"HTTP transport error calling model endpoint: {exc}") from None
+                raise ModelError(
+                    "transport_error",
+                    f"HTTP transport error calling model endpoint: {exc}",
+                ) from None
         except ModelError as exc:
+            retryable = (
+                exc.code in _RETRYABLE_MODEL_ERRORS
+                and (cancel is None or not cancel.is_set())
+                and attempt < len(_TRANSPORT_RETRY_DELAYS)
+            )
+            if retryable and cancel is not None and cancel.wait(_TRANSPORT_RETRY_DELAYS[attempt]):
+                raise ModelError(
+                    "cancelled",
+                    "Model request cancelled",
+                    details={"retries": attempt} if attempt > 0 else None,
+                ) from None
+            if retryable:
+                if cancel is None:
+                    time.sleep(_TRANSPORT_RETRY_DELAYS[attempt])
+                continue
             details = exc.details or {}
             if attempt > 0 and "retries" not in details:
                 exc.details = {**details, "retries": attempt}

@@ -9,7 +9,7 @@ from typing import Any
 from REAgent.errors import CadError, ProtocolError
 from REAgent.host.properties import resolve_link_sub
 
-_POINT_POS = {"start": 1, "end": 2, "center": 3}
+_POINT_POS = {"point": 1, "start": 1, "end": 2, "center": 3}
 _ORIGIN_PLANES = {"XY_Plane", "XZ_Plane", "YZ_Plane"}
 _POINT_DIMS = {"DistanceX", "DistanceY"}
 _RADIAL_DIMS = {"Diameter", "Radius"}
@@ -44,14 +44,26 @@ def _req_float(val: Any, label: str, *, code: str, positive: bool = False) -> fl
     return out
 
 
-def _req_xy(item: dict[str, Any], key: str, label: str) -> tuple[float, float]:
-    pt = item.get(key)
-    if not isinstance(pt, list) or len(pt) != 2:
-        raise ProtocolError("invalid_sketch_geometry", f"{label}.{key} must be a [x, y] coordinate pair")
+def _parse_xy(raw: Any, label: str) -> tuple[float, float]:
+    if not isinstance(raw, list) or len(raw) != 2:
+        raise ProtocolError("invalid_sketch_geometry", f"{label} must be an [x, y] coordinate pair")
     return (
-        _req_float(pt[0], f"{label}.{key}[0]", code="invalid_sketch_geometry"),
-        _req_float(pt[1], f"{label}.{key}[1]", code="invalid_sketch_geometry"),
+        _req_float(raw[0], f"{label}[0]", code="invalid_sketch_geometry"),
+        _req_float(raw[1], f"{label}[1]", code="invalid_sketch_geometry"),
     )
+
+
+def _req_xy(item: dict[str, Any], key: str, label: str) -> tuple[float, float]:
+    return _parse_xy(item.get(key), f"{label}.{key}")
+
+
+def _req_xy_list(raw: Any, label: str, *, min_len: int = 0) -> list[tuple[float, float]]:
+    if not isinstance(raw, list) or len(raw) < min_len:
+        raise ProtocolError(
+            "invalid_sketch_geometry",
+            f"{label} must be a list of at least {min_len} [x, y] coordinate pairs",
+        )
+    return [_parse_xy(point, f"{label}[{index}]") for index, point in enumerate(raw)]
 
 
 def _resolve_support(doc: Any, body: Any, support: Any) -> tuple[Any, list[str]]:
@@ -69,8 +81,63 @@ def _resolve_support(doc: Any, body: Any, support: Any) -> tuple[Any, list[str]]
     return resolved
 
 
+def _to_bspline(item: dict[str, Any], Part: Any, App: Any) -> Any:
+    poles = _req_xy_list(item.get("poles"), "bspline.poles", min_len=2)
+    count = len(poles)
+    periodic = item.get("periodic", False)
+    if not isinstance(periodic, bool):
+        raise ProtocolError("invalid_sketch_geometry", "bspline.periodic must be bool")
+    degree = item.get("degree", min(3, count - 1))
+    if type(degree) is not int:
+        raise ProtocolError("invalid_sketch_geometry", "bspline.degree must be int")
+    max_degree = count if periodic else count - 1
+    if not 1 <= degree <= max_degree:
+        raise ProtocolError("invalid_sketch_geometry", f"bspline.degree must be between 1 and {max_degree}, got {degree}")
+    if ("knots" in item) != ("multiplicities" in item):
+        raise ProtocolError("invalid_sketch_geometry", "bspline requires both knots and multiplicities, or neither")
+    if "knots" in item:
+        raw_knots = item["knots"]
+        raw_mults = item["multiplicities"]
+        if not isinstance(raw_knots, list) or not raw_knots or not isinstance(raw_mults, list) or not raw_mults:
+            raise ProtocolError("invalid_sketch_geometry", "bspline.knots and bspline.multiplicities must be non-empty lists")
+        knots = [_req_float(value, f"bspline.knots[{index}]", code="invalid_sketch_geometry") for index, value in enumerate(raw_knots)]
+        mults = []
+        for index, value in enumerate(raw_mults):
+            if type(value) is not int or value <= 0:
+                raise ProtocolError("invalid_sketch_geometry", f"bspline.multiplicities[{index}] must be a positive integer")
+            mults.append(value)
+    elif periodic:
+        knots = [float(i) for i in range(count + 1)]
+        mults = [1] * (count + 1)
+    else:
+        num_internal = count - degree - 1
+        knots = [i / (num_internal + 1) for i in range(num_internal + 2)]
+        mults = [degree + 1] + [1] * num_internal + [degree + 1]
+    weights = None
+    if "weights" in item:
+        raw_weights = item["weights"]
+        if not isinstance(raw_weights, list) or len(raw_weights) != count:
+            raise ProtocolError("invalid_sketch_geometry", f"bspline.weights must be a list of {count} positive numbers")
+        weights = [
+            _req_float(value, f"bspline.weights[{index}]", code="invalid_sketch_geometry", positive=True)
+            for index, value in enumerate(raw_weights)
+        ]
+    curve = Part.BSplineCurve()
+    vectors = [App.Vector(x, y, 0.0) for x, y in poles]
+    if weights is None:
+        curve.buildFromPolesMultsKnots(vectors, mults, knots, periodic, degree)
+    else:
+        curve.buildFromPolesMultsKnots(vectors, mults, knots, periodic, degree, weights)
+    return curve
+
+
 def _to_part_geom(item: dict[str, Any], Part: Any, App: Any) -> Any:
     kind = item.get("kind")
+    if kind == "point":
+        x, y = _req_xy(item, "point", "point")
+        return Part.Point(App.Vector(x, y, 0.0))
+    if kind == "bspline":
+        return _to_bspline(item, Part, App)
     if kind == "line":
         sx, sy = _req_xy(item, "start", "line")
         ex, ey = _req_xy(item, "end", "line")
@@ -116,7 +183,7 @@ def _point_ref(idx: dict[str, int], ref: Any, field: str) -> tuple[int, int]:
     ref_obj = _req_dict(ref, field, code="invalid_constraint")
     pos = ref_obj.get("position")
     if not isinstance(pos, str) or pos not in _POINT_POS:
-        raise ProtocolError("invalid_point_position", f"Invalid point position {pos!r}; expected start/end/center")
+        raise ProtocolError("invalid_point_position", f"Invalid point position {pos!r}; expected point/start/end/center")
     gid = _req_str(ref_obj, "geometry_id", field, code="invalid_constraint")
     return _geom_idx(idx, gid), _POINT_POS[pos]
 
@@ -167,25 +234,53 @@ def _to_constraint(item: Any, idx: dict[str, int], Sketcher: Any) -> Any:
     raise ProtocolError("unsupported_constraint", f"Unsupported sketch constraint kind {kind!r}")
 
 
+def sketch_diagnostics(sketch: Any) -> dict[str, Any]:
+    """Read native solver diagnostics without triggering a solve."""
+    return {
+        "dof": int(sketch.DoF),
+        "fully_constrained": sketch.FullyConstrained,
+        "conflicting_constraints": [int(i) - 1 for i in sketch.ConflictingConstraints if int(i) >= 1],
+        "redundant_constraints": [int(i) - 1 for i in sketch.RedundantConstraints if int(i) >= 1],
+    }
+
+
 def build_sketch(
     doc: Any,
     body: Any,
     name: str,
     *,
-    support: Any,
+    support: Any = None,
     geometry: list[dict[str, Any]],
     constraints: list[dict[str, Any]],
     external_geometry: list[Any] | None,
+    replace: bool = False,
 ) -> dict[str, Any]:
-    """Create a constrained sketch attached to an Origin plane or face."""
+    """Create, or redefine in place, a constrained sketch attached to an Origin plane or face."""
     import FreeCAD as App
     import Part
     import Sketcher
 
-    resolved = _resolve_support(doc, body, support)
-    sketch = body.newObject("Sketcher::SketchObject", name)
-    sketch.AttachmentSupport = [resolved]
-    sketch.MapMode = "FlatFace"
+    if replace:
+        sketch = doc.getObject(name)
+        if sketch is None or sketch.TypeId != "Sketcher::SketchObject":
+            actual = "missing object" if sketch is None else sketch.TypeId
+            raise CadError("invalid_sketch_target", f"Cannot replace {name!r}: expected Sketcher::SketchObject, got {actual}")
+        if body is None:
+            body = next((obj for obj in doc.Objects if obj.TypeId == "PartDesign::Body" and sketch in obj.Group), None)
+        sketch.deleteAllConstraints()
+        sketch.deleteAllGeometry()
+        ext_count = sum(len(subs) for _, subs in sketch.ExternalGeometry)
+        for index in range(ext_count - 1, -1, -1):
+            sketch.delExternal(index)
+        resolved = _resolve_support(doc, body, support) if support is not None else None
+    else:
+        if doc.getObject(name) is not None:
+            raise CadError("object_exists", f"Object {name!r} already exists; pass replace=True to redefine a sketch in place")
+        resolved = _resolve_support(doc, body, support)
+        sketch = body.newObject("Sketcher::SketchObject", name)
+    if resolved is not None:
+        sketch.AttachmentSupport = [resolved]
+        sketch.MapMode = "FlatFace"
 
     indices: dict[str, int] = {"X_Axis": -1, "Y_Axis": -2}
     for index, raw in enumerate(external_geometry or (), start=3):
@@ -204,7 +299,7 @@ def build_sketch(
         gid = _req_str(gobj, "id", "geometry item", code="invalid_sketch_geometry")
         if gid in indices:
             raise ProtocolError("duplicate_geometry_id", f"Duplicate sketch geometry ID {gid!r}")
-        construction = gobj.get("construction", False)
+        construction = gobj.get("construction", gobj.get("kind") == "point")
         if not isinstance(construction, bool):
             raise ProtocolError("invalid_sketch_geometry", f"Geometry '{gid}' field 'construction' must be bool")
         indices[gid] = sketch.addGeometry(_to_part_geom(gobj, Part, App), construction)
@@ -212,11 +307,13 @@ def build_sketch(
     for item in constraints:
         sketch.addConstraint(_to_constraint(item, indices, Sketcher))
 
+    solve_status = sketch.solve()
+    diagnostics = sketch_diagnostics(sketch)
     return {
         "name": sketch.Name,
-        "body": body.Name,
-        "solve_status": sketch.solve(),
-        "fully_constrained": sketch.FullyConstrained,
+        "body": body.Name if body is not None else None,
+        "solve_status": solve_status,
+        **diagnostics,
         "geometry_count": len(geometry),
         "constraint_count": len(constraints),
     }
@@ -282,11 +379,13 @@ def update_sketch_constraints(sketch: Any, body: Any, updates: list[dict[str, An
         sketch.setDatum(index, math.radians(value) if meta["type"] == "Angle" else value)
         updated_indices.append(index)
 
+    solve_status = sketch.solve()
+    diagnostics = sketch_diagnostics(sketch)
     return {
         "name": sketch.Name,
         "body": body.Name if body is not None else None,
         "updated_indices": updated_indices,
-        "solve_status": sketch.solve(),
-        "fully_constrained": sketch.FullyConstrained,
+        "solve_status": solve_status,
+        **diagnostics,
         "constraint_count": len(constraints),
     }

@@ -343,7 +343,15 @@ def _face_summary(index: int, face: Any) -> dict[str, Any]:
 
 
 def _edge_summary(index: int, edge: Any) -> dict[str, Any]:
-    curve, vertices = edge.Curve, edge.Vertexes
+    degenerated = bool(getattr(edge, "Degenerated", False))
+    if not degenerated:
+        try:
+            curve = edge.Curve
+        except Exception:
+            degenerated = True
+    if degenerated:
+        return {"ref": f"Edge{index}", "type": "Degenerated", "length": round(getattr(edge, "Length", 0.0), 6)}
+    vertices = edge.Vertexes
     curve_type = type(curve).__name__
     row: dict[str, Any] = {
         "ref": f"Edge{index}",
@@ -353,6 +361,18 @@ def _edge_summary(index: int, edge: Any) -> dict[str, Any]:
     if len(vertices) >= 2:
         row["start"] = _vec(vertices[0].Point)
         row["end"] = _vec(vertices[-1].Point)
+    if curve_type == "BSplineCurve":
+        if hasattr(curve, "Degree"):
+            row["degree"] = int(curve.Degree)
+        if hasattr(curve, "getPoles"):
+            poles = curve.getPoles()
+            if len(poles) <= 16:
+                row["poles"] = [_vec(pt) for pt in poles]
+                row["knots"] = [round(float(k), 6) for k in curve.getKnots()]
+                row["multiplicities"] = [int(m) for m in curve.getMultiplicities()]
+                row["periodic"] = bool(curve.isPeriodic())
+                if hasattr(curve, "isRational") and curve.isRational():
+                    row["weights"] = [round(float(w), 6) for w in curve.getWeights()]
     if hasattr(curve, "Center") and hasattr(curve, "Radius"):
         row["center"] = _vec(curve.Center)
         row["radius"] = round(curve.Radius, 6)
@@ -361,8 +381,17 @@ def _edge_summary(index: int, edge: Any) -> dict[str, Any]:
     if hasattr(curve, "MajorRadius") and hasattr(curve, "MinorRadius"):
         row["major_radius"] = round(curve.MajorRadius, 6)
         row["minor_radius"] = round(curve.MinorRadius, 6)
+    edge_closed = False
+    if curve_type == "Circle":
+        is_closed = getattr(edge, "isClosed", None)
+        if is_closed is None:
+            edge_closed = len(vertices) < 2
+        elif callable(is_closed):
+            edge_closed = bool(is_closed())
+        else:
+            edge_closed = bool(is_closed)
     if (
-        curve_type not in ("Line", "Circle")
+        (curve_type not in ("Line", "Circle") or (curve_type == "Circle" and not edge_closed))
         and hasattr(edge, "valueAt")
         and hasattr(edge, "FirstParameter")
         and hasattr(edge, "LastParameter")
