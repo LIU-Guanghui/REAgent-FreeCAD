@@ -2,11 +2,12 @@ Read when: Authoring `cad_sketch` geometry items, constraints, axes, or external
 
 ## Atomic `cad_sketch` Contract (`Sketcher::SketchObject`)
 
-Pass `name`, `geometry`, `constraints`, and `support` (required on create; optional with `replace: true`). FreeCAD builds and solves the sketch in one transaction, returning `solve_status`, `dof`, `fully_constrained`, `conflicting_constraints`, `redundant_constraints`, `geometry_count`, and `constraint_count`.
+Pass `name`, `geometry`, `constraints`, `support` (required when creating; omit with `replace: true` on an existing sketch to keep its attachment), and optional `attachment_offset`. FreeCAD builds and solves the sketch in one transaction, returning `solve_status`, `dof`, `fully_constrained`, `conflicting_constraints`, `redundant_constraints`, `geometry_count`, and `constraint_count`.
 
-- **`replace: true`**: Redefine an existing `Sketcher::SketchObject` in place while preserving downstream `Profile` links (omit `support` to keep its current attachment). Creating with an existing name requires `replace: true`.
+- **`replace: true`**: When a same-name `Sketcher::SketchObject` exists, redefine it in place while preserving downstream `Profile` links; otherwise create it from `support`/`parent`. Without `replace: true`, reusing an existing name fails.
+- **`attachment_offset`** (optional): Placement `{position, axis, angle_deg}` in the sketch local frame (`position[2]` along the sketch normal); omitting it with `replace: true` keeps the current offset.
 - **`support`**:
-  - Origin plane name: `"XY_Plane"`, `"XZ_Plane"`, or `"YZ_Plane"`.
+  - Origin plane: `"XY_Plane"` (normal `+Z`, x→`+X`, y→`+Y`), `"XZ_Plane"` (normal `-Y`, x→`+X`, y→`+Z`), or `"YZ_Plane"` (normal `+X`, x→`+Y`, y→`+Z`).
   - Face or Datum plane: `{"object": "BaseBox", "subelements": ["Face6"]}` or `"DatumPlane"` (requires current `rev` when using `FaceN`).
 
 ## Exact Supported Geometry Kinds (`7` Kinds)
@@ -46,8 +47,6 @@ Every item in `constraints` requires a non-empty string `"kind"` matching one of
 - `PointOnObject`: `point`, `geometry_id`
 - `Symmetric`: `first_point`, `second_point`, and (`symmetry_point` OR `symmetry_geometry`)
 
-- **Constraint intent**:
-  - Analytic profiles: use minimal, non-redundant geometric relations and key driving dimensions so the sketch stays readable and editable via `update_constraints`.
-  - Multi-segment or spline contours: close loops with `Coincident` and anchor only key datums or endpoints against solver drift; avoid piling absolute-coordinate dimensions onto every vertex just to reach `dof == 0`.
+- **Constraint intent**: close loops with `Coincident` rather than leaving profiles unconstrained (`constraints: []`). For analytic profiles, add minimal non-redundant relations and key driving dimensions for `update_constraints`; for multi-segment or spline contours, anchor only key datums or endpoints against solver drift without piling absolute-coordinate dimensions onto every vertex just to reach `dof == 0`.
 - **Diagnostics**: if `solve_status != 0` or the profile looks wrong, inspect contour closure, `construction` flags, over-/under-constraint, and the support plane. `conflicting_constraints` and `redundant_constraints` are 0-based; only indices quoted in raw FreeCAD solver error text are 1-based (`1` -> `constraints[0]`).
-- **In-place edits**: read 0-based indices via `cad_inspect(object_name=...)` and pass `update_constraints=[{"index": i, "value": v}]` only for `active`, `driving` dimensional constraints without `expression_driven` (omit `support`, `geometry`, `constraints`, `external_geometry`, `parent`).
+- **In-place edits**: read 0-based indices via `cad_inspect(object_name=...)` and pass `update_constraints=[{"index": i, "value": v}]` only for `active`, `driving` dimensional constraints without `expression_driven` (omit `support`, `geometry`, `constraints`, `external_geometry`, `parent`, `attachment_offset`).

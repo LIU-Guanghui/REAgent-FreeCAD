@@ -7,7 +7,6 @@ from dataclasses import dataclass
 from itertools import accumulate, product
 from math import ceil, dist, floor, hypot, inf, prod, sqrt
 import os
-from types import SimpleNamespace
 from typing import Any, Callable, Iterator, Sequence
 
 from REAgent.errors import ProtocolError
@@ -200,10 +199,11 @@ def _triangle_distance_sq(point: _Point, triangle: _Triangle) -> float:
 class _TriangleGrid:
     """Index facet AABBs on a uniform grid and measure exact surface distances."""
 
-    def __init__(self, triangles: list[_Triangle], bbox: Any) -> None:
+    def __init__(self, triangles: list[_Triangle]) -> None:
         self._triangles = triangles
-        self._origin = bbox.XMin, bbox.YMin, bbox.ZMin
-        span = _subtract((bbox.XMax, bbox.YMax, bbox.ZMax), self._origin)
+        vertices = [point for triangle in triangles for point in triangle]
+        self._origin = tuple(min(point[axis] for point in vertices) for axis in range(3))
+        span = tuple(max(point[axis] for point in vertices) - origin for axis, origin in enumerate(self._origin))
         self._step = (max(span) or 1.0) / ceil(len(triangles) ** (1 / 3))
         self._last = tuple(floor(axis / self._step) for axis in span)
         self._cells: dict[_Cell, list[int]] = {}
@@ -346,6 +346,8 @@ def _step_cuts(source: Any, target: Any, source_volume: float, target_volume: fl
         raise ValueError("STEP boolean cut volumes are unbalanced")
     smaller_volume = min(source_volume, target_volume)
     intersection = (inter_source + inter_target) / 2
+    if intersection <= tol_v:
+        raise ValueError("STEP boolean cuts share no volume")
     if smaller_volume <= 0 or intersection > smaller_volume + tol_v:
         raise ValueError("STEP boolean intersection is outside the solid volume bounds")
     common_volume = min(max(intersection, 0.0), smaller_volume)
@@ -374,14 +376,6 @@ def _cached_step_shape(source_path: str) -> Any:
     return _STEP_SHAPE_CACHE[1]
 
 
-def _grid_bbox(summary: dict[str, Any]) -> Any:
-    low, high = summary["min"], summary["max"]
-    return SimpleNamespace(
-        XMin=low[0], YMin=low[1], ZMin=low[2],
-        XMax=high[0], YMax=high[1], ZMax=high[2],
-    )
-
-
 def _compare_step_surface_sampling(
     source: Any,
     shape: Any,
@@ -406,8 +400,8 @@ def _compare_step_surface_sampling(
         )
         return "needs_review"
 
-    source_grid = _TriangleGrid(source_triangles, _grid_bbox(source_bbox))
-    target_grid = _TriangleGrid(target_triangles, _grid_bbox(target["bbox"]))
+    source_grid = _TriangleGrid(source_triangles)
+    target_grid = _TriangleGrid(target_triangles)
     forward = _measure(source_samples, target_grid.distance)
     reverse = _measure(target_samples, source_grid.distance)
     comparison.update(method="surface_sampling", tol_mm=tol_mm, fallback_reason=fallback_reason)
@@ -494,7 +488,7 @@ def _compare_stl(source_path: str, shape: Any, target: dict[str, Any], compariso
         comparison["skipped_reason"] = "invalid_target_brep"
         return "fail", watertight
 
-    reverse = _measure(target_samples, _TriangleGrid(triangles, bbox).distance)
+    reverse = _measure(target_samples, _TriangleGrid(triangles).distance)
     comparison.update(
         _comparison_bbox(source_bbox, target["bbox"]),
         method="mesh_surface_sampling", tol_mm=tol_mm, mesh_facets=mesh.CountFacets,

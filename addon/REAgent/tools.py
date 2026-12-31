@@ -146,8 +146,8 @@ TOOLS_BY_NAME: dict[str, ToolSpec] = {
                 "name": {"type": "string"},
                 "support": {
                     "description": (
-                        "Origin plane, object name, or {object, subelements}; required on create, "
-                        "optional with replace=true to keep current attachment."
+                        "Origin plane, object name, or {object, subelements}; required for a new sketch, "
+                        "optional with replace=true on an existing sketch to keep current attachment."
                     ),
                 },
                 "geometry": {
@@ -172,11 +172,18 @@ TOOLS_BY_NAME: dict[str, ToolSpec] = {
                 "replace": {
                     "type": "boolean",
                     "description": (
-                        "Redefine an existing Sketcher::SketchObject in place while preserving downstream Profile links; "
-                        "cannot combine with update_constraints or parent."
+                        "Redefine an existing same-name Sketcher::SketchObject in place while preserving downstream Profile links; "
+                        "when the target does not exist, create it from support/parent; cannot combine with update_constraints."
                     ),
                 },
-                "parent": {"type": "string", "description": "Body for a new sketch; incompatible with replace=true."},
+                "parent": {"type": "string", "description": "PartDesign::Body for a new sketch; ignored when replacing an existing sketch."},
+                "attachment_offset": {
+                    "type": "object",
+                    "description": (
+                        "Optional Placement {position, axis, angle_deg} applied to AttachmentOffset in the sketch local frame; "
+                        "omitted with replace=true keeps current offset."
+                    ),
+                },
                 "rev": _REV_PROP,
                 "intent": {"type": "string"},
             },
@@ -378,7 +385,7 @@ def normalize_tool_args(name: str, args: Any) -> dict[str, Any]:
         if "update_constraints" in out:
             if replace:
                 raise ProtocolError("invalid_tool_args", "cad_sketch 'replace' cannot be combined with 'update_constraints'")
-            forbidden = [k for k in ("support", "geometry", "constraints", "external_geometry", "parent") if k in out]
+            forbidden = [k for k in ("support", "geometry", "constraints", "external_geometry", "parent", "attachment_offset") if k in out]
             if forbidden:
                 raise ProtocolError("invalid_tool_args", f"cad_sketch 'update_constraints' cannot be combined with {', '.join(forbidden)}")
             updates = out["update_constraints"]
@@ -388,8 +395,6 @@ def normalize_tool_args(name: str, args: Any) -> dict[str, Any]:
                 if not isinstance(item, dict) or type(item.get("index")) is not int:
                     raise ProtocolError("invalid_tool_args", "Each update_constraints entry requires integer 'index'")
         else:
-            if replace and "parent" in out:
-                raise ProtocolError("invalid_tool_args", "cad_sketch 'replace' cannot be combined with 'parent'")
             required = ("geometry", "constraints") if replace else ("support", "geometry", "constraints")
             for req in required:
                 if req not in out:

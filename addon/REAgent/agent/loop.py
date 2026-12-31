@@ -26,7 +26,7 @@ def _elapsed_ms(started: float) -> int:
     return max(0, int((time.monotonic() - started) * 1000))
 
 
-def _batch_stop(recent_errors: Sequence[tuple[str, str]], cancel: threading.Event | None) -> str | None:
+def _batch_stop(recent_errors: Sequence[tuple[str, str, str]], cancel: threading.Event | None) -> str | None:
     if cancel is not None and cancel.is_set():
         return "cancelled"
     if len(recent_errors) >= 3 and recent_errors[-3] == recent_errors[-2] == recent_errors[-1]:
@@ -228,7 +228,7 @@ class AgentLoop:
             appended_msg = Message(role="user", text=user_text, attachments=tuple(attachments))
             self._messages.append(appended_msg)
 
-        recent_errors: list[tuple[str, str]] = []
+        recent_errors: list[tuple[str, str, str]] = []
         last_text = ""
 
         for step in range(1, self.config.max_steps + 1):
@@ -330,7 +330,8 @@ class AgentLoop:
                     )
 
                 if result.is_error:
-                    recent_errors.append((call.name, result.content))
+                    args_key = call.raw_arguments if call.parse_error else json.dumps(call.arguments, sort_keys=True, ensure_ascii=False)
+                    recent_errors.append((call.name, args_key, result.content))
                 else:
                     recent_errors.clear()
 
@@ -343,7 +344,7 @@ class AgentLoop:
                     final_text=last_text,
                     usage=self.usage,
                     steps=step,
-                    error=recent_errors[-1][1] if stop_reason == "stalled" else None,
+                    error=recent_errors[-1][2] if stop_reason == "stalled" else None,
                 )
 
         return AgentResult(status="max_steps", final_text=last_text, usage=self.usage, steps=self.config.max_steps)

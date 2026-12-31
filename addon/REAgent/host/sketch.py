@@ -7,7 +7,7 @@ import re
 from typing import Any
 
 from REAgent.errors import CadError, ProtocolError
-from REAgent.host.properties import resolve_link_sub
+from REAgent.host.properties import apply_properties, resolve_link_sub
 
 _POINT_POS = {"point": 1, "start": 1, "end": 2, "center": 3}
 _ORIGIN_PLANES = {"XY_Plane", "XZ_Plane", "YZ_Plane"}
@@ -254,17 +254,20 @@ def build_sketch(
     constraints: list[dict[str, Any]],
     external_geometry: list[Any] | None,
     replace: bool = False,
+    attachment_offset: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Create, or redefine in place, a constrained sketch attached to an Origin plane or face."""
     import FreeCAD as App
     import Part
     import Sketcher
 
-    if replace:
-        sketch = doc.getObject(name)
-        if sketch is None or sketch.TypeId != "Sketcher::SketchObject":
-            actual = "missing object" if sketch is None else sketch.TypeId
-            raise CadError("invalid_sketch_target", f"Cannot replace {name!r}: expected Sketcher::SketchObject, got {actual}")
+    existing = doc.getObject(name)
+    if existing is not None:
+        if not replace:
+            raise CadError("object_exists", f"Object {name!r} already exists; pass replace=True to redefine a sketch in place")
+        if existing.TypeId != "Sketcher::SketchObject":
+            raise CadError("invalid_sketch_target", f"Cannot replace {name!r}: expected Sketcher::SketchObject, got {existing.TypeId}")
+        sketch = existing
         if body is None:
             body = next((obj for obj in doc.Objects if obj.TypeId == "PartDesign::Body" and sketch in obj.Group), None)
         sketch.deleteAllConstraints()
@@ -274,13 +277,15 @@ def build_sketch(
             sketch.delExternal(index)
         resolved = _resolve_support(doc, body, support) if support is not None else None
     else:
-        if doc.getObject(name) is not None:
-            raise CadError("object_exists", f"Object {name!r} already exists; pass replace=True to redefine a sketch in place")
+        if support is None:
+            raise ProtocolError("invalid_tool_args", f"Missing required parameter 'support' when creating new sketch {name!r}")
         resolved = _resolve_support(doc, body, support)
         sketch = body.newObject("Sketcher::SketchObject", name)
     if resolved is not None:
         sketch.AttachmentSupport = [resolved]
         sketch.MapMode = "FlatFace"
+    if attachment_offset is not None:
+        apply_properties(doc, sketch, {"AttachmentOffset": attachment_offset})
 
     indices: dict[str, int] = {"X_Axis": -1, "Y_Axis": -2}
     for index, raw in enumerate(external_geometry or (), start=3):

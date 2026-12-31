@@ -161,19 +161,26 @@ def _run_transaction(
     try:
         result = fn()
         doc.recompute()
+        target = result.get("name")
         for obj in doc.Objects:
-            if obj.Name not in pre_bad and _has_error(obj):
+            if (obj.Name not in pre_bad or obj.Name == target) and _has_error(obj):
+                details: dict[str, Any] = {"object": obj.Name}
+                if obj.TypeId == "Sketcher::SketchObject":
+                    details.update(sketch_diagnostics(obj))
                 raise CadError(
                     "recompute_failed",
                     f"{obj.Name} recompute failed: {obj.getStatusString()}",
-                    details={"object": obj.Name},
+                    details=details,
                 )
         doc.commitTransaction()
     except Exception:
         doc.abortTransaction()
+        doc.recompute()
         raise
     session.rev_count += 1
     result["rev"] = session.current_rev()
+    if (name := result.get("name")) is not None and (obj := doc.getObject(name)) is not None and (bbox := object_bbox(obj)) is not None:
+        result["bbox"] = bbox
     return result
 
 
@@ -322,6 +329,7 @@ def cad_sketch(
     update_constraints: list[dict[str, Any]] | None = None,
     parent: str | None = None,
     replace: bool = False,
+    attachment_offset: dict[str, Any] | None = None,
     rev: str | None = None,
     intent: str = "",
 ) -> dict[str, Any]:
@@ -341,14 +349,16 @@ def cad_sketch(
     _require_valid_rev(session, {"support": support, "external_geometry": external_geometry}, rev)
 
     def run() -> dict[str, Any]:
+        existing = doc.getObject(name)
         return build_sketch(
             doc,
-            None if replace else _body_for(doc, parent),
+            None if replace and existing is not None else _body_for(doc, parent),
             name,
             support=support,
             geometry=geometry,
             constraints=constraints,
             external_geometry=external_geometry,
+            attachment_offset=attachment_offset,
             replace=replace,
         )
 

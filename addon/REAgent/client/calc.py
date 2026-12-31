@@ -21,7 +21,8 @@ CALC_TOOL_SPEC = ToolSpec(
         "Stateless math calculator for expressions, trigonometry, geometry, and coordinates. Supports arithmetic, "
         "comparisons, boolean/ternary logic, list/tuple literals with integer indexing, sequential assignments (x = expr), "
         "constants (pi, tau, e), and whitelisted functions (abs, round, min, max, sum, len, pow, sqrt, hypot, sin, cos, "
-        "tan, asin, acos, atan, atan2, radians, degrees, floor, ceil, fabs, copysign, fmod, log, log10, exp)."
+        "tan, asin, acos, atan, atan2, radians, degrees, floor, ceil, fabs, copysign, fmod, log, log10, exp). "
+        "Use ** for power, bare function names (no math. prefix), and one expression or x = expr per item."
     ),
     input_schema={
         "type": "object",
@@ -182,7 +183,10 @@ def _eval(node: ast.AST, variables: dict[str, Any]) -> Any:
         return value[int(index)]
     if isinstance(node, ast.Call):
         if not isinstance(node.func, ast.Name) or node.func.id not in _FUNCTION_NAMES:
-            raise ProtocolError("calc_error", "Only whitelisted function names may be called")
+            raise ProtocolError(
+                "calc_error",
+                f"Unsupported function '{ast.unparse(node.func)}'; call whitelisted functions directly without 'math.' prefix",
+            )
         if node.keywords or any(isinstance(arg, ast.Starred) for arg in node.args):
             raise ProtocolError("calc_error", "Keyword and starred arguments are not supported")
         return _invoke(node.func.id, [_eval(arg, variables) for arg in node.args])
