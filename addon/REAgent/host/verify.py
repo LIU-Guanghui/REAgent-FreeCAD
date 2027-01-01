@@ -315,6 +315,8 @@ def _comparison_bbox(source_bbox: dict[str, Any], target_bbox: dict[str, Any]) -
     return {
         "source_bbox": source_bbox,
         "bbox_size_diff_mm": [abs(delta) for delta in _subtract(source_bbox["size_mm"], target_bbox["size_mm"])],
+        "bbox_min_diff_mm": [round(t - s, 4) or 0.0 for s, t in zip(source_bbox["min"], target_bbox["min"])],
+        "bbox_max_diff_mm": [round(t - s, 4) or 0.0 for s, t in zip(source_bbox["max"], target_bbox["max"])],
     }
 
 

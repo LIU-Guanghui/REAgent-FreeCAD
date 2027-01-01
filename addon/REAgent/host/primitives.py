@@ -11,6 +11,7 @@ from REAgent.host.properties import (
     inspect_properties,
     list_geometry_page,
     object_bbox,
+    object_geometry_summary,
     resolve_object,
     select_primary_shape,
     shape_tight_bbox,
@@ -249,6 +250,8 @@ def cad_inspect(
     bbox = object_bbox(obj)
     if bbox is not None:
         out["bbox"] = bbox
+    if (geometry_summary := object_geometry_summary(obj)) is not None:
+        out["geometry_summary"] = geometry_summary
     if obj.TypeId == "PartDesign::Body":
         out.update(_body_inspection_fields(obj))
     return out

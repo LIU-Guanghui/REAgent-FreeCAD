@@ -29,11 +29,15 @@ _VERIFY_REVIEW_FOCUS = {
     "stp2cad": (
         "Even with near-perfect IoU, check MISSING/EXTRA bounds and paired views against intentional revisions. "
         "Each residual list is filtered by volume threshold and shows at most 5 regions. "
-        "An empty list with positive residual volume still indicates a deviation."
+        "An empty list with positive residual volume still indicates a deviation. "
+        "Use signed bounding-box min/max differences rather than centroids to identify global translation, "
+        "rotation, or mirror misalignment first, then assess local residuals."
     ),
     "stl2cad": (
         "Use hotspot direction, mesh watertightness and paired views to distinguish mesh discretization "
-        "from structural defects."
+        "from structural defects. "
+        "Use signed bounding-box min/max differences rather than centroids to identify global translation, "
+        "rotation, or mirror misalignment first, then assess local hotspots."
     ),
     "drawing2cad": (
         "Compare the DXF top view with Target HLR and orthographic views. Check DIMENSION overrides "
@@ -185,8 +189,11 @@ def format_verify_summary(report: dict[str, Any]) -> str:
         ):
             if (value := comparison.get(key)) is not None:
                 metrics.append(f"{label} {value:.6g}{unit}")
-        if size_diff := comparison.get("bbox_size_diff_mm"):
-            metrics.append(f"bbox size diff {_verify_coordinates(size_diff)} mm")
+        for key, label in (
+            ("bbox_size_diff_mm", "bbox size diff"), ("bbox_min_diff_mm", "bbox min diff"), ("bbox_max_diff_mm", "bbox max diff"),
+        ):
+            if (value := comparison.get(key)) is not None and (key != "bbox_size_diff_mm" or value):
+                metrics.append(f"{label} {_verify_coordinates(value)} mm")
         if (within := comparison.get("worst_within_tol_ratio")) is not None:
             metrics.append(f"within tol {within:.1%}")
         if (watertight := comparison.get("mesh_watertight")) is not None:
@@ -241,7 +248,10 @@ def build_verify_review_prompt(
         "where applicable, distinguishing intentional changes requested by the user from unintended deviations.\n"
         "For each check, briefly state the requirement, supporting evidence, verdict (PASS, FAIL, or NEEDS_REVIEW) "
         "and missing evidence. Mark NEEDS_REVIEW when global metrics and views cannot establish a local position "
-        "or dimension. Never guess or combine results from different CAD revisions.\n"
+        "or dimension. Never guess or combine results from different CAD revisions. "
+        "Only when FAIL checks or unintended deviations exist, first note global pose, orientation, or bounds "
+        "misalignment, then list local differences, tie each issue to its view or measurement evidence, and end "
+        "with concise prioritized fixes; remain read-only and still judge user-requested intentional changes as PASS.\n"
         f"Workflow: {workflow}. {_VERIFY_REVIEW_FOCUS[workflow]}"
     )
     parts = []

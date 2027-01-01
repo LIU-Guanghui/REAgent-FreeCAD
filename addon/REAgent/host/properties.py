@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 import math
 from typing import Any
 
@@ -237,6 +238,57 @@ def object_bbox(obj: Any) -> dict[str, Any] | None:
         summary["facets"] = facets
     if any(not math.isfinite(v) or abs(v) >= 1e20 for key in ("min", "max") for v in summary[key]):
         return None
+    return summary
+
+
+def _finite_measure(value: float) -> float | None:
+    val = float(value)
+    return round(val, 4) or 0.0 if math.isfinite(val) and abs(val) < 1e20 else None
+
+
+def _finite_bbox(bb: Any) -> bool:
+    return all(math.isfinite(v) and abs(v) < 1e20 for v in (bb.XMin, bb.YMin, bb.ZMin, bb.XMax, bb.YMax, bb.ZMax))
+
+
+def object_geometry_summary(obj: Any) -> dict[str, Any] | None:
+    """Return compact topology and size statistics for a Shape or Mesh object."""
+    shape = getattr(obj, "Shape", None)
+    if shape is not None and not shape.isNull():
+        faces = shape.Faces
+        if not faces or not _finite_bbox(shape.BoundBox):
+            return None
+        if (area := _finite_measure(shape.Area)) is None:
+            return None
+        solids = shape.Solids
+        volume = _finite_measure(shape.Volume) if solids else 0.0
+        if volume is None:
+            return None
+        return {
+            "solids": len(solids),
+            "shells": len(shape.Shells),
+            "faces": len(faces),
+            "edges": len(shape.Edges),
+            "volume_mm3": volume,
+            "area_mm2": area,
+            "face_types": dict(sorted(Counter(type(face.Surface).__name__ for face in faces).items())),
+        }
+    mesh = getattr(obj, "Mesh", None)
+    if mesh is None or (facets := mesh.CountFacets) <= 0:
+        return None
+    if not _finite_bbox(mesh.BoundBox) or (area := _finite_measure(mesh.Area)) is None:
+        return None
+    watertight = bool(mesh.isSolid())
+    summary: dict[str, Any] = {
+        "facets": int(facets),
+        "points": int(mesh.CountPoints),
+        "area_mm2": area,
+        "watertight": watertight,
+    }
+    if watertight:
+        volume = _finite_measure(mesh.Volume)
+        if volume is None:
+            return None
+        summary["volume_mm3"] = volume
     return summary
 
 

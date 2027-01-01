@@ -65,7 +65,9 @@ class TranscriptWidget(QtWidgets.QScrollArea):
 
     def append_message(self, role: str, text: str) -> None:
         self._stream_row = None
-        self._set_row_text(self._create_row(role), text)
+        if not (clean := text.strip()):
+            return
+        self._set_row_text(self._create_row(role), clean)
 
     def append_stream_delta(self, chunk: str) -> None:
         if self._stream_row is None:
@@ -75,8 +77,13 @@ class TranscriptWidget(QtWidgets.QScrollArea):
 
     def finish_stream(self, final_text: str | None = None) -> None:
         row, self._stream_row = self._stream_row, None
-        if row is not None and final_text is not None and final_text != row.text:
-            self._set_row_text(row, final_text)
+        if row is None:
+            return
+        clean = (row.text if final_text is None else final_text).strip()
+        if not clean:
+            self._remove_row(row)
+        elif clean != row.text:
+            self._set_row_text(row, clean)
 
     def eventFilter(self, watched: Any, event: Any) -> bool:
         if watched is self.viewport() and event.type() == QtCore.QEvent.Resize:
@@ -129,13 +136,16 @@ class TranscriptWidget(QtWidgets.QScrollArea):
         row.editor.setPlainText(text)
         self._reflow_row(row)
 
-    def _remove_oldest(self) -> None:
-        row = self._rows.popleft()
+    def _remove_row(self, row: _MessageRow) -> None:
+        self._rows.remove(row)
         self._layout.removeWidget(row.frame)
         row.frame.hide()
         row.frame.deleteLater()
         if self._stream_row is row:
             self._stream_row = None
+
+    def _remove_oldest(self) -> None:
+        self._remove_row(self._rows[0])
 
     def _reflow_row(self, row: _MessageRow) -> None:
         width = self.viewport().width()

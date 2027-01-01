@@ -46,6 +46,7 @@ _HLR_TO_VIEW = {
 }
 _TILE_WIDTH = 640
 _TILE_HEIGHT = 480
+_AXIS_TRIAD = (("X", (210, 40, 40)), ("Y", (30, 150, 50)), ("Z", (35, 95, 220)))
 
 _Vec3 = tuple[float, float, float]
 
@@ -68,6 +69,43 @@ def _camera_basis(forward: _Vec3, up: _Vec3) -> tuple[_Vec3, _Vec3, _Vec3]:
     right = _normalize(_cross(fwd, up))
     ortho_up = _normalize(_cross(right, fwd))
     return right, ortho_up, fwd
+
+
+def _draw_axis_triad(
+    painter: Any, qt_core: Any, qt_gui: Any, direction: str, origin_x: float, origin_y: float,
+) -> None:
+    spec = VIEW_CAMERA_SPECS[direction]
+    right, ortho_up, fwd = _camera_basis(spec["forward"], spec["up"])
+    painter.save()
+    try:
+        painter.setRenderHint(qt_gui.QPainter.Antialiasing, True)
+        for _depth, label, color, dx, dy in sorted(
+            ((fwd[i], label, color, right[i], -ortho_up[i]) for i, (label, color) in enumerate(_AXIS_TRIAD)),
+            reverse=True,
+        ):
+            length = math.hypot(dx, dy)
+            qcolor = qt_gui.QColor(*color)
+            painter.setPen(qt_gui.QPen(qcolor, 2.0))
+            painter.setBrush(qt_gui.Qt.NoBrush)
+            if length <= 0.15:
+                painter.setBrush(qcolor)
+                painter.drawEllipse(qt_core.QPointF(origin_x, origin_y), 2.5, 2.5)
+                continue
+            ux, uy = dx / length, dy / length
+            tip_x, tip_y = origin_x + ux * 24.0, origin_y + uy * 24.0
+            painter.drawLine(qt_core.QPointF(origin_x, origin_y), qt_core.QPointF(tip_x, tip_y))
+            for side in (-1.0, 1.0):
+                wing_x = tip_x - ux * 7.0 - uy * side * 3.5
+                wing_y = tip_y - uy * 7.0 + ux * side * 3.5
+                painter.drawLine(qt_core.QPointF(tip_x, tip_y), qt_core.QPointF(wing_x, wing_y))
+            label_x, label_y = origin_x + ux * 34.0, origin_y + uy * 34.0
+            painter.drawText(
+                qt_core.QRectF(label_x - 7.0, label_y - 8.0, 14.0, 16.0),
+                qt_core.Qt.AlignCenter,
+                label,
+            )
+    finally:
+        painter.restore()
 
 
 def _camera_quaternion(forward: _Vec3, up: _Vec3) -> tuple[float, float, float, float]:
@@ -220,6 +258,7 @@ def render_hlr_three_view(shape: Any, *, qt_core: Any = None, qt_gui: Any = None
                         qt_core.QPointF(x_center + (u - u_center) * px_per_mm, y_center - (v - v_center) * px_per_mm)
                         for u, v in line
                     ]))
+            _draw_axis_triad(painter, qt_core, qt_gui, view, x + 42.0, y + _TILE_HEIGHT - 42.0)
 
         x, y = _TILE_WIDTH + margin, _TILE_HEIGHT + margin
         for i, (pen, label) in enumerate(((visible_pen, "Visible"), (hidden_pen, "Hidden"))):
@@ -264,6 +303,13 @@ def _capture_tiles(
                 image = qt_gui.QImage(tile_path)
                 if image.isNull():
                     raise CadError("render_read_failed", f"Failed to read rendered frame for view {direction!r}")
+                if image.format() != qt_gui.QImage.Format_ARGB32:
+                    image = image.convertToFormat(qt_gui.QImage.Format_ARGB32)
+                painter = qt_gui.QPainter(image)
+                try:
+                    _draw_axis_triad(painter, qt_core, qt_gui, direction, 42.0, _TILE_HEIGHT - 42.0)
+                finally:
+                    painter.end()
                 tiles[direction] = image
         finally:
             active_view.setCamera(camera)

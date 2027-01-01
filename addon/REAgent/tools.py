@@ -46,7 +46,10 @@ _REV_PROP = {
 
 TOOLS_BY_NAME: dict[str, ToolSpec] = {
     "cad_inspect": ToolSpec(
-        description="Inspect the document tree, writable property metadata, BoundBox, or paginated geometry.",
+        description=(
+            "Inspect the document tree, writable properties, BoundBox, or paginated geometry; "
+            "single-object queries also return a global geometry/mesh statistics summary."
+        ),
         input_schema={
             "type": "object",
             "properties": {
@@ -86,8 +89,9 @@ TOOLS_BY_NAME: dict[str, ToolSpec] = {
     ),
     "cad_render": ToolSpec(
         description=(
-            "Render a single view, 4-view orthographic grid, paired Source/Target views, "
-            "or Target-only orthographic HLR three-view (solid visible lines, dashed hidden lines)."
+            "Render a single view, 4-view orthographic grid, paired Source/Target, or Target-only HLR three-view "
+            "(solid visible, dashed hidden lines). Every view draws a lower-left RGB triad (Red=X, Green=Y, Blue=Z); "
+            "screen axes: front: right +X/up +Z, right: right +Y/up +Z, top: right +X/up +Y."
         ),
         input_schema={
             "type": "object",

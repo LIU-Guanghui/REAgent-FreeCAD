@@ -7,7 +7,7 @@ from typing import Any
 
 from REAgent.errors import CadError, ProtocolError
 from REAgent.host.primitives import SessionState
-from REAgent.host.properties import object_bbox
+from REAgent.host.properties import object_bbox, object_geometry_summary
 from REAgent.protocol import DEFAULT_MODEL_EXT, SessionBinding
 
 _SOURCE_EXTS = frozenset({".stp", ".step", ".stl", ".dxf"})
@@ -44,6 +44,13 @@ def load_stl_mesh(path: str) -> Any:
     return Mesh.Mesh(path)
 
 
+def _source_info(obj: Any, **fields: Any) -> dict[str, Any]:
+    info = {**fields, "bbox": object_bbox(obj)}
+    if (summary := object_geometry_summary(obj)) is not None:
+        info["geometry_summary"] = summary
+    return info
+
+
 def _import_source_document(doc: Any, ext: str, source_path: str, app: Any) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     if ext in (".stp", ".step"):
         shape = load_step_shape(source_path)
@@ -52,12 +59,7 @@ def _import_source_document(doc: Any, ext: str, source_path: str, app: Any) -> t
         obj = doc.addObject("Part::Feature", "Source")
         obj.Shape = shape
         doc.recompute()
-        return {
-            "kind": "stp",
-            "source_path": source_path,
-            "solid_count": solid_count,
-            "bbox": object_bbox(obj),
-        }, []
+        return _source_info(obj, kind="stp", source_path=source_path, solid_count=solid_count), []
 
     if ext == ".stl":
         mesh = load_stl_mesh(source_path)
@@ -67,12 +69,7 @@ def _import_source_document(doc: Any, ext: str, source_path: str, app: Any) -> t
         obj = doc.addObject("Mesh::Feature", "Source")
         obj.Mesh = mesh
         doc.recompute()
-        return {
-            "kind": "stl",
-            "source_path": source_path,
-            "facets": facets,
-            "bbox": object_bbox(obj),
-        }, []
+        return _source_info(obj, kind="stl", source_path=source_path, facets=facets), []
 
     import ImportGui
     from importDXF import DxfDraftPostProcessor
